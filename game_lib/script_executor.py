@@ -1,6 +1,7 @@
 import time
 import pyautogui
 import traceback
+import os  # 新增：用于目录处理
 from tkinter import messagebox
 from typing import List
 from data_models import ScriptCommand
@@ -8,7 +9,7 @@ from config_manager import CONFIG
 
 
 class ScriptExecutor:
-    def __init__(self, commands: List[ScriptCommand]):
+    def __init__(self, commands: List[ScriptCommand], main_window=None):
         self.commands = commands
         self.running = False
         self.paused = False
@@ -16,6 +17,9 @@ class ScriptExecutor:
         self.current_loop_count = 1
         self.loop = True
         self.loop_interval = CONFIG["default_loop_interval"]
+        self.main_window = main_window  # 保存主窗口引用
+        # 定义cache目录（可根据CONFIG配置，这里示例为固定路径）
+        self.cache_dir = CONFIG.get("cache_dir", "./cache/screenshots")
 
     def toggle_pause(self):
         self.paused = not self.paused
@@ -61,7 +65,6 @@ class ScriptExecutor:
             time.sleep(1)
 
     def wait_next_loop(self):
-        
         print(f"[{self.current_loop_count}] 脚本循环结束，等待下一轮开始...")
         # self.ui_callbacks["on_loop_end"]()
 
@@ -74,6 +77,40 @@ class ScriptExecutor:
 
         self.current_index = 0
         self.current_loop_count += 1
+
+        # ========== 新增：保存main_window截图到cache目录 ==========
+        if self.current_loop_count % 10 == 0:
+            self.save_main_window_screenshot()
+
+    def save_main_window_screenshot(self):
+        """保存main_window的截图到cache目录"""
+        try:
+            # 确保cache目录存在
+            os.makedirs(self.cache_dir, exist_ok=True)
+
+            if self.main_window:
+                # 获取tkinter窗口的坐标和尺寸
+                x = self.main_window.winfo_x()
+                y = self.main_window.winfo_y()
+                width = self.main_window.winfo_width()
+                height = self.main_window.winfo_height()
+                # 截取指定区域（窗口区域）
+                screenshot = pyautogui.screenshot(region=(x, y, width, height))
+            else:
+                # 如果没有主窗口，截取全屏
+                screenshot = pyautogui.screenshot()
+
+            # 截图文件名（包含循环次数，避免覆盖）
+            screenshot_name = f"main_window_loop_{self.current_loop_count}.png"
+            screenshot_path = os.path.join(self.cache_dir, screenshot_name)
+
+            # 保存截图
+            screenshot.save(screenshot_path)
+            print(f"[{self.current_loop_count}] 主窗口截图已保存至：{screenshot_path}")
+
+        except Exception as e:
+            print(f"[{self.current_loop_count}] 保存截图失败：{str(e)}")
+            traceback.print_exc()
 
     def check_status(self):
         while self.paused and self.running:
