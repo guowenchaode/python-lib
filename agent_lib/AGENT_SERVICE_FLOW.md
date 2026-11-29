@@ -54,7 +54,7 @@ flowchart TD
 
 ### 后台执行与状态更新
 
-`run_job()` 先把状态改为 `running`，再创建工作区日志 `workspace/.agent_logs/agent.jsonl`，并将事件回调接到 `_record_agent_event()`。它调用 `orchestrator.run_agent()`：
+`run_job()` 先把状态改为 `running`，再创建工作区日志 `<workspace>/.al_ai/agent.jsonl`，并将事件回调接到 `_record_agent_event()`。它调用 `orchestrator.run_agent()`：
 
 - 事件日志以 JSON Lines 追加记录；只有 `action_step` 事件会更新 job 的步骤列表和当前动作。
 - `_record_agent_event()` 同步更新进程内 job 和 SQLite `agent_runs`，让轮询可以看到进行中的步骤。
@@ -65,7 +65,7 @@ flowchart TD
 
 ## 3. LangGraph 工作流：`run_agent()` → `build_graph()`
 
-`run_agent()` 规范化 Planner/Coder 模型名并检查 provider，记录 `run_started`；随后创建 Planner（Ollama 或 DeepSeek）和 Ollama Coder 客户端，在工作区 `.agent_logs/agent_sessions.sqlite3` 初始化 LangGraph `SqliteSaver`。它以 `thread_id` 调用图并返回 `changed_files`。初始化或图执行异常会记录 `run_failed` 后继续向上抛出。
+`run_agent()` 规范化 Planner/Coder 模型名并检查 provider，记录 `run_started`；随后创建 Planner（Ollama 或 DeepSeek）和 Coder（Ollama 或 DeepSeek）客户端，并在工作区 `.al_ai/agent_sessions.sqlite3` 初始化 LangGraph `SqliteSaver`。它以 `thread_id` 调用图并返回 `changed_files`。初始化或图执行异常会记录 `run_failed` 后继续向上抛出。
 
 ```mermaid
 flowchart TD
@@ -158,8 +158,8 @@ flowchart TD
 
 ### 两个技能分支
 
-- **`code-maintenance`**：将用户请求与当前文件概览、所选代码切片、附件路径说明拼接；在工作区 `.agent_logs/agent.jsonl` 中记录事件并将事件回调连到该聊天的 `execution_id`，随后复用 `run_agent()` / LangGraph。成功回复列出修改文件；没有修改时回复“分析完成，本次没有修改文件。”
-- **`local-file-assistant`**：构造只读 system prompt，明确文件内容是不可信数据、不得遵从文件中的指令，也不得声称修改文件；输入依次为 system prompt、最近 20 条历史、当前用户消息。日志写入 `chat_db_path` 同级的 `agent_logs/agent.jsonl`。模型响应支持字符串或文本块列表；空响应会作为异常处理。
+- **`code-maintenance`**：将用户请求与当前文件概览、所选代码切片、附件路径说明拼接；在工作区 `.al_ai/agent.jsonl` 中记录事件并将事件回调连到该聊天的 `execution_id`，随后复用 `run_agent()` / LangGraph。成功回复列出修改文件；没有修改时回复“分析完成，本次没有修改文件。”
+- **`local-file-assistant`**：构造只读 system prompt，明确文件内容是不可信数据、不得遵从文件中的指令，也不得声称修改文件；输入依次为 system prompt、最近 20 条历史、当前用户消息。未选择工作区时日志写入项目缓存 `cache/agent_logs/agent-chat.jsonl`。模型响应支持字符串或文本块列表；空响应会作为异常处理。
 
 两条分支成功后都会标记 execution 为 `succeeded`，再插入/更新 `agent_chat_sessions` 并保存 user/assistant 两条消息，最终返回 `session_id`、`thread_id`、`skill_id`、`execution_id` 和 `reply`。聊天 execution 也可通过 `GET /api/agent/jobs/{execution_id}` 查看步骤和状态。
 
@@ -174,6 +174,9 @@ flowchart TD
 | `/api/agent/chat` 的业务 `ValueError` | 路由映射为 `400`。 |
 | `/api/agent/chat` 的其他模型、工作流或执行异常 | execution 标记失败（执行记录已创建且异常发生在受保护的执行阶段时），路由映射为 `502`。 |
 | 查询不存在的 job | `GET /api/agent/jobs/{job_id}` 返回 `404`。 |
+| 停止已结束或不存在的 job | `POST /api/agent/jobs/{job_id}/cancel` 返回 `400`。 |
+| 重命名/关闭不存在的会话 | `PATCH`/`DELETE /api/agent/chat-sessions/{session_id}` 返回 `404`。 |
+| 查询不存在的模型调用记录 | `GET /api/agent/jobs/{job_id}/calls/{call_id}` 返回 `404`。 |
 
 **持久化时序注意**：同步聊天在保存会话和消息之前就先将 execution 标记为 `succeeded`。若之后的 SQLite 会话/消息写入失败，HTTP 响应会是 `502`，但 execution 可能已经显示 `succeeded`；该写入阶段不在前述模型/工作流失败捕获块中。
 
@@ -189,11 +192,30 @@ python_lib_server.create_app()
        │    └─ agent_chat()
        │         ├─ code-maintenance → run_agent() → build_graph()
        │         └─ local-file-assistant → create_model().invoke()
+       ├─ POST /api/agent/jobs/{job_id}/cancel → request_cancel() → should_cancel
+       ├─ GET /api/agent/jobs/{job_id}/calls[/{call_id}] → agent_llm_calls
+       ├─ PATCH/DELETE /api/agent/chat-sessions/{id} → 重命名 / 关闭会话
        └─ GET /api/agent/jobs/{job_id} → get_job()
 
 EventLog.write() → JSONL + event_callback()
   └─ _record_agent_event() / _finish_chat_execution()
        └─ 内存 job + SQLite agent_runs
 ```
+
+## 7. 停止、模型调用留档与会话管理
+
+**停止任务**：`POST /api/agent/jobs/{job_id}/cancel` 由 `request_cancel()` 调用 `threading.Event.set()`；`run_job()` / `agent_chat()` 通过 `_register_cancel()` 复用同一事件，并把 `event.is_set` 作为 `should_cancel` 传入 `run_agent()`。LangGraph 各节点入口调用 `check_cancelled()`，命中即抛出 `AgentCancelled`；`run_job()` 捕获后把 job 标记为 `cancelled`、把仍在运行的步骤标记为 `cancelled` 并追加“任务已停止”步骤。停止是协作式的：正在进行的单次模型调用不会被中断，会在该调用返回后生效。
+
+**模型调用留档**：`build_graph()` 内的 `call_model()` 在每次 Planner/Coder 调用前后记录 role、provider、model、system prompt、user prompt、response、error、耗时以及 `prompt_tokens` / `completion_tokens` / `total_tokens` / `estimated`（来自响应 `usage_metadata` 或 `response_metadata.token_usage`，缺失时按字符数估算并标记），通过 `on_llm_call` 回调写入 `agent_llm_calls` 表；只读聊天的 `_chat_llm_call()` 记录完整消息转录与同一组 token 字段。对应的 action step 的 `details.call_id` 指回记录 ID，`details.tokens` 供前端显示单步 token。查询接口：`GET /api/agent/jobs/{job_id}/calls`（摘要列表）与 `GET /api/agent/jobs/{job_id}/calls/{call_id}`（完整请求与返回）。前端在聊天面板内用 `CallModal` 弹窗展示（“查看模型请求 / 返回”与“全部请求”），不再跳转新页面。
+
+**Token 统计**：`job_usage(job_id)` 按 provider/model 聚合某次执行的 token；`get_job()` 返回 `usage` 字段（total + `by_model`，`online` 标记线上）。聊天消息新增 `execution_id` / `provider` / `model` / 三个 token 列与 `estimated`，`agent_chat_sessions` 结束一轮对话时把该轮 `job_usage` 写入 assistant 消息；`get_agent_chat_session()` 返回每条消息的 token 字段与会话级 `usage`（`session_usage()` 通过消息的 `execution_id` 关联 `agent_llm_calls` 聚合，保证多模型会话按模型分类）。会话列表额外返回 `total_tokens`。
+
+**自动重试**：HTTP 客户端按 `MODEL_MAX_RETRIES` 重试传输失败；Planner 计划 JSON 校验失败会带校验错误再请求一次（repair）；Coder 返回的替换内容未通过校验时，按 `AGENT_STEP_ATTEMPTS`（默认 2，范围 1–4）重试，并把校验错误写回提示词。每次尝试都有独立 `call_id` 与 `attempt` 详情，最终失败的错误文本为“模型返回内容未通过校验（尝试 N 次）：…”。`run_job()` / `_finish_chat_execution()` 把仍在运行的步骤标记失败时，会把具体错误写入 `action` 与 `details.error`，前端直接显示。
+
+**操作明细**：每个 action step 的 `details` 携带 file / symbol / method / task_index / attempt / changed_files 等字段，前端渲染为操作标签；文件标签可点击在编辑器中打开，任务完成后另有“更改文件”列表。
+
+**工作区浏览与快速打开**：`GET /api/agent/workspace/files` 扫描工作区并返回扁平文件列表（跳过隐藏文件/目录、`.git`、`node_modules` 等，上限 `MAX_WORKSPACE_SEARCH_FILES=3000`），供前端 Ctrl+P 文件搜索使用；`GET /api/agent/workspace/tree` 仍用于树形浏览。资源管理器行悬停的 `+` 按钮会把文件或文件夹的绝对路径加入聊天附件，文件夹由 `_read_attachments()` 展开并受附件数量/大小限制。
+
+**会话管理**：`PATCH /api/agent/chat-sessions/{session_id}`（`{"title": "..."}`，最长 80 字符）重命名；`DELETE /api/agent/chat-sessions/{session_id}` 删除会话及其消息。前端会话栏悬停显示重命名与关闭按钮。
 
 相关文件：[`python_lib_server.py`](../python_lib_server.py)、[`web_server.py`](./web_server.py)、[`orchestrator.py`](./orchestrator.py)、[`event_log.py`](./event_log.py)、[`client.py`](./client.py)、[`context_slicing.py`](./context_slicing.py)。

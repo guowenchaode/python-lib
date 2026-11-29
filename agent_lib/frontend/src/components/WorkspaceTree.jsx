@@ -18,25 +18,40 @@ function TreeEntry({
   loading,
   onToggle,
   onOpenFile,
+  onAdd,
 }) {
   const isDirectory = entry.type === "directory";
   return (
     <li className="tree-node">
-      <button
-        type="button"
-        className={`tree-entry${isDirectory ? " directory" : " file"}`}
-        aria-expanded={isDirectory ? Boolean(expanded[entry.path]) : undefined}
-        onClick={() => isDirectory ? onToggle(entry) : onOpenFile(entry.path)}
-      >
-        <span className="tree-chevron">
-          {isDirectory ? (expanded[entry.path] ? "▾" : "▸") : ""}
-        </span>
-        {!isDirectory && (
-          <span className={`tree-file-dot ${extensionOf(entry.name)}`} aria-hidden="true" />
-        )}
-        <span className="tree-name">{entry.name}</span>
-        {loading[entry.path] && <span className="tree-loading">…</span>}
-      </button>
+      <div className="tree-row">
+        <button
+          type="button"
+          className={`tree-entry${isDirectory ? " directory" : " file"}`}
+          aria-expanded={isDirectory ? Boolean(expanded[entry.path]) : undefined}
+          onClick={() => isDirectory ? onToggle(entry) : onOpenFile(entry.path)}
+        >
+          <span className="tree-chevron">
+            {isDirectory ? (expanded[entry.path] ? "▾" : "▸") : ""}
+          </span>
+          {!isDirectory && (
+            <span className={`tree-file-dot ${extensionOf(entry.name)}`} aria-hidden="true" />
+          )}
+          <span className="tree-name">{entry.name}</span>
+          {loading[entry.path] && <span className="tree-loading">…</span>}
+        </button>
+        <button
+          type="button"
+          className="tree-add"
+          title={isDirectory ? "添加文件夹到 Chat 上下文" : "添加文件到 Chat 上下文"}
+          aria-label={`${isDirectory ? "添加文件夹" : "添加文件"} ${entry.name} 到 Chat 上下文`}
+          onClick={(event) => {
+            event.stopPropagation();
+            onAdd?.(entry);
+          }}
+        >
+          +
+        </button>
+      </div>
       {isDirectory && expanded[entry.path] && (
         <ul className="tree-children">
           {(childrenByPath[entry.path] || []).map((child) => (
@@ -48,6 +63,7 @@ function TreeEntry({
               loading={loading}
               onToggle={onToggle}
               onOpenFile={onOpenFile}
+              onAdd={onAdd}
             />
           ))}
           {!loading[entry.path] && !childrenByPath[entry.path]?.length && (
@@ -59,7 +75,7 @@ function TreeEntry({
   );
 }
 
-export default function WorkspaceTree({ workspace, onOpenFile }) {
+export default function WorkspaceTree({ workspace, onOpenFile, onAdd }) {
   const [childrenByPath, setChildrenByPath] = useState({});
   const [expanded, setExpanded] = useState({});
   const [loading, setLoading] = useState({});
@@ -135,6 +151,7 @@ export default function WorkspaceTree({ workspace, onOpenFile }) {
             loading={loading}
             onToggle={toggleDirectory}
             onOpenFile={onOpenFile}
+            onAdd={onAdd}
           />
         ))}
       </ul>

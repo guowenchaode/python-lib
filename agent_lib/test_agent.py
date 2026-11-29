@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 
@@ -605,6 +605,254 @@ class GraphWorkflowTests(unittest.TestCase):
             self.assertIn("cache.clear();", updated_source)
 
 
+    def test_coder_step_retries_after_invalid_response(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source_file = root / "sample.py"
+            source_file.write_text("def greet(name):\n    return name\n", encoding="utf-8")
+            plan = json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "file": "sample.py",
+                            "symbol": "greet",
+                            "instruction": "Return a greeting",
+                        }
+                    ]
+                }
+            )
+            replacement = "def greet(name):\n    return f'hello {name}'\n"
+            planner = FakeModel([plan])
+            coder = FakeModel(
+                ["this is not json", json.dumps({"replacement": replacement})]
+            )
+            event_path = root / ".agent_logs" / "events.jsonl"
+            checkpoint_path = root / ".agent_logs" / "sessions.sqlite3"
+
+            with EventLog(event_path) as log:
+                with SqliteSaver.from_conn_string(str(checkpoint_path)) as saver:
+                    graph = build_graph(root, planner, coder, log, saver)
+                    result = graph.invoke(
+                        {
+                            "repo_root": str(root),
+                            "task_text": "Add a greeting",
+                            "history": [],
+                        },
+                        {"configurable": {"thread_id": "coder-retry"}},
+                    )
+
+            self.assertEqual(result["changed_files"], ["sample.py"])
+            self.assertEqual(len(coder.prompts), 2)
+            self.assertIn("rejected by validation", coder.prompts[1])
+            self.assertIn("hello", source_file.read_text(encoding="utf-8"))
+
+    def test_coder_step_fails_with_attempt_details_after_retries(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "sample.py").write_text(
+                "def greet(name):\n    return name\n", encoding="utf-8"
+            )
+            plan = json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "file": "sample.py",
+                            "symbol": "greet",
+                            "instruction": "Return a greeting",
+                        }
+                    ]
+                }
+            )
+            planner = FakeModel([plan])
+            coder = FakeModel(["bad response", "still bad"])
+            event_path = root / ".agent_logs" / "events.jsonl"
+            checkpoint_path = root / ".agent_logs" / "sessions.sqlite3"
+            events: list[dict] = []
+
+            with EventLog(
+                event_path, event_callback=lambda event: events.append(event)
+            ) as log:
+                with SqliteSaver.from_conn_string(str(checkpoint_path)) as saver:
+                    graph = build_graph(root, planner, coder, log, saver)
+                    with self.assertRaisesRegex(ValueError, "未通过校验（尝试 2 次）"):
+                        graph.invoke(
+                            {
+                                "repo_root": str(root),
+                                "task_text": "Add a greeting",
+                                "history": [],
+                            },
+                            {"configurable": {"thread_id": "coder-retry-fail"}},
+                        )
+
+            failed = [
+                event
+                for event in events
+                if event.get("event") == "action_step"
+                and event.get("status") == "failed"
+            ]
+            self.assertTrue(failed)
+            self.assertEqual(failed[-1]["details"]["attempts"], 2)
+            self.assertIn("error", failed[-1]["details"])
+
+
+    def test_validate_plan_accepts_absolute_paths_and_missing_instruction(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            java_file = root / "Demo.java"
+            java_file.write_text(
+                "package demo;\n\n"
+                "public class Demo {\n"
+                "    public static String greet(int id) {\n"
+                '        return "g" + id;\n'
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            plan = json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "file": str(java_file),
+                            "symbol": "Demo",
+                            "method": "greet",
+                            "operation": "add_static_javadoc",
+                        }
+                    ]
+                }
+            )
+
+            validated = _validate_plan(plan, root)
+
+            self.assertEqual(len(validated), 1)
+            self.assertEqual(validated[0]["relative_file"], "Demo.java")
+            self.assertEqual(validated[0]["method"], "greet")
+            self.assertIn("greet", validated[0]["instruction"])
+
+    def test_planner_failure_reports_the_validation_reason(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "sample.py").write_text(
+                "def greet(name):\n    return name\n", encoding="utf-8"
+            )
+            bad_plan = json.dumps(
+                {"tasks": [{"file": "sample.py", "symbol": "greet"}]}
+            )
+            planner = FakeModel([bad_plan, bad_plan])
+            event_path = root / ".agent_logs" / "events.jsonl"
+            checkpoint_path = root / ".agent_logs" / "sessions.sqlite3"
+            events: list[dict] = []
+
+            with EventLog(
+                event_path, event_callback=lambda event: events.append(event)
+            ) as log:
+                with SqliteSaver.from_conn_string(str(checkpoint_path)) as saver:
+                    graph = build_graph(root, planner, FakeModel([]), log, saver)
+                    with self.assertRaises(ValueError):
+                        graph.invoke(
+                            {
+                                "repo_root": str(root),
+                                "task_text": "Add a description",
+                                "history": [],
+                            },
+                            {"configurable": {"thread_id": "plan-reason"}},
+                        )
+
+            failed = [
+                event
+                for event in events
+                if event.get("event") == "action_step"
+                and event.get("status") == "failed"
+                and event.get("title") == "Planner 分析并制定计划"
+            ]
+            self.assertTrue(failed)
+            self.assertIn("needs a non-empty instruction", failed[-1]["action"])
+            self.assertIn("first_error", failed[-1]["details"])
+
+    def test_default_cache_dir_honours_environment(self) -> None:
+        from agent_lib.orchestrator import default_cache_dir
+
+        with patch.dict(os.environ, {"AGENT_CACHE_DIR": str(Path(os.sep) / "tmp" / "cache")}):
+            self.assertEqual(
+                default_cache_dir(),
+                (Path(os.sep) / "tmp" / "cache").resolve(),
+            )
+
+
+    def test_validate_plan_expands_class_level_javadoc_tasks(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "Demo.java").write_text(
+                "package demo;\n\n"
+                "public class Demo {\n"
+                "    public static int one() { return 1; }\n"
+                "    public static int two() { return 2; }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            plan = json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "file": "Demo.java",
+                            "symbol": "Demo",
+                            "operation": "add_static_javadoc",
+                        }
+                    ]
+                }
+            )
+
+            validated = _validate_plan(plan, root)
+
+            self.assertEqual(sorted(task["method"] for task in validated), ["one", "two"])
+            self.assertTrue(all(task["instruction"] for task in validated))
+
+
+    def test_unsupported_request_fails_fast_with_chat_hint(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "sample.py").write_text("def greet():\n    pass\n", encoding="utf-8")
+            planner = FakeModel(
+                [
+                    json.dumps(
+                        {
+                            "tasks": [],
+                            "unsupported_reason": "This is a read-only lookup.",
+                        }
+                    )
+                ]
+            )
+            event_path = root / ".agent_logs" / "events.jsonl"
+            checkpoint_path = root / ".agent_logs" / "sessions.sqlite3"
+            events: list[dict] = []
+
+            with EventLog(
+                event_path, event_callback=lambda event: events.append(event)
+            ) as log:
+                with SqliteSaver.from_conn_string(str(checkpoint_path)) as saver:
+                    graph = build_graph(root, planner, FakeModel([]), log, saver)
+                    with self.assertRaisesRegex(ValueError, "Chat 模式"):
+                        graph.invoke(
+                            {
+                                "repo_root": str(root),
+                                "task_text": "List files related to MapActivity",
+                                "history": [],
+                            },
+                            {"configurable": {"thread_id": "unsupported"}},
+                        )
+
+            # A read-only request must not trigger a repair round-trip.
+            self.assertEqual(len(planner.prompts), 1)
+            failed = [
+                event
+                for event in events
+                if event.get("event") == "action_step"
+                and event.get("status") == "failed"
+                and event.get("title") == "Planner 分析并制定计划"
+            ]
+            self.assertTrue(failed)
+            self.assertIn("Chat 模式", failed[-1]["action"])
+
+
 class ConversationTests(unittest.TestCase):
     def test_multiple_tasks_share_workspace_and_session(self) -> None:
         with TemporaryDirectory() as temporary:
@@ -686,6 +934,100 @@ class ConversationTests(unittest.TestCase):
 
         self.assertEqual(result, 2)
         self.assertEqual(calls, [])
+
+
+class ModelProviderRoutingTests(unittest.TestCase):
+    def test_run_agent_uses_selected_provider_for_each_model(self) -> None:
+        from agent_lib import orchestrator
+
+        class FakeSaver:
+            @classmethod
+            def from_conn_string(cls, _path):
+                return cls()
+
+            def __enter__(self):
+                return object()
+
+            def __exit__(self, *_exc):
+                return False
+
+        graph = SimpleNamespace(invoke=lambda *_args, **_kwargs: {"changed_files": []})
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (
+                patch.object(orchestrator, "create_model") as create_model,
+                patch.object(orchestrator, "SqliteSaver", FakeSaver),
+                patch.object(orchestrator, "build_graph", return_value=graph) as build_graph,
+            ):
+                changed = orchestrator.run_agent(
+                    root,
+                    "Refactor the parser",
+                    MagicMock(),
+                    "thread-1",
+                    planner_model_name="deepseek-chat",
+                    coder_model_name="deepseek-reasoner",
+                    planner_provider="deepseek",
+                    coder_provider="deepseek",
+                )
+
+        self.assertEqual(changed, [])
+        planner_call, coder_call = create_model.call_args_list
+        self.assertEqual(planner_call.args[0], "deepseek-chat")
+        self.assertEqual(planner_call.kwargs["provider"], "deepseek")
+        self.assertEqual(coder_call.args[0], "deepseek-reasoner")
+        self.assertEqual(coder_call.kwargs["provider"], "deepseek")
+        self.assertEqual(build_graph.call_args.kwargs["coder_provider"], "deepseek")
+
+    def test_run_agent_checkpoint_lives_in_workspace_al_ai(self) -> None:
+        from agent_lib import orchestrator
+
+        recorded: list[Path] = []
+
+        class FakeSaver:
+            @classmethod
+            def from_conn_string(cls, path):
+                recorded.append(Path(path))
+                return cls()
+
+            def __enter__(self):
+                return object()
+
+            def __exit__(self, *_exc):
+                return False
+
+        graph = SimpleNamespace(invoke=lambda *_args, **_kwargs: {"changed_files": []})
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (
+                patch.object(orchestrator, "create_model"),
+                patch.object(orchestrator, "SqliteSaver", FakeSaver),
+                patch.object(orchestrator, "build_graph", return_value=graph),
+            ):
+                orchestrator.run_agent(
+                    root,
+                    "Refactor",
+                    MagicMock(),
+                    "thread-1",
+                    planner_model_name="planner",
+                    coder_model_name="coder",
+                )
+
+        self.assertEqual(recorded[0], root / ".al_ai" / "agent_sessions.sqlite3")
+
+    def test_run_agent_rejects_unknown_coder_provider(self) -> None:
+        from agent_lib import orchestrator
+
+        with TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError, "coder model provider"):
+                orchestrator.run_agent(
+                    Path(directory),
+                    "Refactor the parser",
+                    MagicMock(),
+                    "thread-1",
+                    planner_model_name="planner",
+                    coder_model_name="coder",
+                    coder_provider="openai",
+                )
 
 
 if __name__ == "__main__":

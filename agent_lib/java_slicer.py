@@ -30,23 +30,53 @@ _STATIC_METHOD = re.compile(
 
 
 def top_level_java_types(source: str, filename: str = "<source>") -> list[str]:
+    return [
+        item["symbol"] for item in top_level_java_type_ranges(source, filename)
+    ]
+
+
+def top_level_java_type_ranges(
+    source: str, filename: str = "<source>"
+) -> list[dict[str, int | str]]:
+    """Return top-level Java types with their 1-based line ranges."""
     masked = _mask_comments_and_literals(source)
     declarations = {
         match.start(): match for match in _TYPE_DECLARATION.finditer(masked)
     }
-    names = []
+    ranges: list[dict[str, int | str]] = []
     depth = 0
+    pending_name: str | None = None
+    pending_start: int | None = None
     for position, char in enumerate(masked):
         match = declarations.get(position)
         if match is not None and depth == 0:
-            names.append(match.group(1))
+            pending_name = match.group(1)
+            pending_start = position
         if char == "{":
             depth += 1
         elif char == "}":
             depth -= 1
             if depth < 0:
                 raise SyntaxError(f"Unmatched closing brace in {filename}")
-    return names
+            if depth == 0 and pending_name is not None and pending_start is not None:
+                ranges.append(
+                    {
+                        "symbol": pending_name,
+                        "start_line": source.count("\n", 0, pending_start) + 1,
+                        "end_line": source.count("\n", 0, position + 1) + 1,
+                    }
+                )
+                pending_name = None
+                pending_start = None
+    if pending_name is not None and pending_start is not None:
+        ranges.append(
+            {
+                "symbol": pending_name,
+                "start_line": source.count("\n", 0, pending_start) + 1,
+                "end_line": len(source.splitlines()) or 1,
+            }
+        )
+    return ranges
 
 
 def _mask_comments_and_literals(source: str) -> str:

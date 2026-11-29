@@ -2,7 +2,11 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .java_slicer import extract_java_class, top_level_java_types
+from .java_slicer import (
+    extract_java_class,
+    top_level_java_type_ranges,
+    top_level_java_types,
+)
 from .slicer import (
     extract_method,
     extract_symbol,
@@ -59,7 +63,7 @@ def describe_file(path: str, source: str) -> dict[str, Any]:
 
     if suffix == ".java":
         try:
-            names = top_level_java_types(source, path)
+            ranges = top_level_java_type_ranges(source, path)
         except SyntaxError as exc:
             raise ValueError(f"Unable to parse Java file {path}: {exc}") from exc
         imports = [
@@ -67,7 +71,10 @@ def describe_file(path: str, source: str) -> dict[str, Any]:
             for line in source.splitlines()
             if re.match(r"\s*(?:package|import)\s+", line)
         ]
-        declarations = "\n".join(f"- type {name}" for name in names) or "- no top-level types"
+        declarations = (
+            "\n".join(f"- type {item['symbol']}" for item in ranges)
+            or "- no top-level types"
+        )
         overview = "\n".join(
             [
                 f"Java source: {path}",
@@ -82,14 +89,15 @@ def describe_file(path: str, source: str) -> dict[str, Any]:
             "overview": _bounded_overview(overview),
             "slices": [
                 {
-                    "symbol": name,
+                    "symbol": item["symbol"],
                     "kind": "type",
-                    "line": None,
-                    "start_line": None,
-                    "end_line": None,
+                    "line": item["start_line"],
+                    "start_line": item["start_line"],
+                    "end_line": item["end_line"],
                 }
-                for name in names
-            ] or [
+                for item in ranges
+            ]
+            or [
                 {
                     "symbol": "__file__",
                     "kind": "file",

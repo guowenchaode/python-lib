@@ -3,12 +3,14 @@ import re
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 
 from python_lib_server import create_app
-from agent_lib.client import create_model
+from agent_lib.client import create_model, model_timeout
+from agent_lib.orchestrator import AgentCancelled
 from agent_lib.web_server import (
     AgentChatRequest,
     AgentRunRequest,
@@ -433,12 +435,12 @@ class OllamaChatServiceTests(unittest.TestCase):
                 coder_model="qwen2.5-coder:1.5b",
             )
             list_models = Mock(side_effect=[
-                ["qwen2.5-coder:1.5b"],
                 ["deepseek-chat", "deepseek-reasoner"],
+                ["qwen2.5-coder:1.5b"],
             ])
             with (
                 patch.object(service, "list_models", list_models),
-                patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-key"}),
+                patch.dict(os.environ, {"DEEPSEEK_API_KEY_CP": "test-key"}),
                 patch("agent_lib.web_server.run_agent", return_value=["module.py"]) as run_agent,
             ):
                 job = service.queue_agent(request, "192.0.2.11")
@@ -450,8 +452,62 @@ class OllamaChatServiceTests(unittest.TestCase):
             )
             history = service.list_agent_history()
             self.assertEqual(history[0]["planner_provider"], "deepseek")
+            self.assertEqual(history[0]["coder_provider"], "ollama")
             self.assertEqual(history[0]["client_ip"], "192.0.2.11")
             self.assertEqual(history[0]["changed_files"], ["module.py"])
+
+    def test_deepseek_agent_coder_provider_is_persisted_and_used(self) -> None:
+        with TemporaryDirectory() as directory:
+            service = AgentWebService(chat_db_path=Path(directory) / "history.sqlite3")
+            request = AgentRunRequest(
+                workspace=directory,
+                task="Update a module",
+                planner_provider="ollama",
+                planner_model="deepseek-r1:8b",
+                coder_provider="deepseek",
+                coder_model="deepseek-chat",
+            )
+            list_models = Mock(side_effect=[
+                ["deepseek-r1:8b"],
+                ["deepseek-chat", "deepseek-reasoner"],
+            ])
+            with (
+                patch.object(service, "list_models", list_models),
+                patch.dict(os.environ, {"DEEPSEEK_API_KEY_CP": "test-key"}),
+                patch("agent_lib.web_server.run_agent", return_value=["module.py"]) as run_agent,
+            ):
+                job = service.queue_agent(request, "192.0.2.12")
+                service.run_job(job["job_id"])
+
+            run_agent.assert_called_once()
+            self.assertEqual(run_agent.call_args.kwargs["coder_provider"], "deepseek")
+            self.assertEqual(run_agent.call_args.kwargs["planner_provider"], "ollama")
+            history = service.list_agent_history()
+            self.assertEqual(history[0]["planner_provider"], "ollama")
+            self.assertEqual(history[0]["coder_provider"], "deepseek")
+            self.assertEqual(history[0]["coder_model"], "deepseek-chat")
+
+    def test_deepseek_coder_requires_api_key(self) -> None:
+        with TemporaryDirectory() as directory:
+            service = AgentWebService(chat_db_path=Path(directory) / "history.sqlite3")
+            request = AgentRunRequest(
+                workspace=directory,
+                task="Update a module",
+                planner_provider="ollama",
+                planner_model="deepseek-r1:8b",
+                coder_provider="deepseek",
+                coder_model="deepseek-chat",
+            )
+            list_models = Mock(side_effect=[
+                ["deepseek-r1:8b"],
+                ["deepseek-chat", "deepseek-reasoner"],
+            ])
+            with (
+                patch.object(service, "list_models", list_models),
+                patch.dict(os.environ, {"DEEPSEEK_API_KEY_CP": ""}),
+            ):
+                with self.assertRaisesRegex(ValueError, "DEEPSEEK_API_KEY_CP"):
+                    service.queue_agent(request, "192.0.2.13")
 
     def test_agent_action_steps_are_live_and_persisted_for_history(self) -> None:
         with TemporaryDirectory() as directory:
@@ -625,9 +681,300 @@ class OllamaChatServiceTests(unittest.TestCase):
         self.assertIn("Allowed commands", response.json()["detail"])
 
     def test_deepseek_client_requires_environment_key(self) -> None:
-        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}):
-            with self.assertRaisesRegex(RuntimeError, "DEEPSEEK_API_KEY"):
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY_CP": ""}):
+            with self.assertRaisesRegex(RuntimeError, "DEEPSEEK_API_KEY_CP"):
                 create_model("deepseek-chat", provider="deepseek")
+
+    def test_model_timeouts_have_generous_defaults_and_env_overrides(self) -> None:
+        with patch.dict(os.environ, {}, clear=False):
+            for name in ("OLLAMA_TIMEOUT", "DEEPSEEK_TIMEOUT", "MODEL_CONNECT_TIMEOUT"):
+                os.environ.pop(name, None)
+            self.assertEqual(model_timeout("ollama").read, 900.0)
+            self.assertEqual(model_timeout("deepseek").read, 300.0)
+            self.assertEqual(model_timeout("ollama").connect, 10.0)
+
+        with patch.dict(
+            os.environ,
+            {"OLLAMA_TIMEOUT": "3600", "MODEL_CONNECT_TIMEOUT": "5"},
+        ):
+            local_timeout = model_timeout("ollama")
+            self.assertEqual(local_timeout.read, 3600.0)
+            self.assertEqual(local_timeout.connect, 5.0)
+
+    def test_local_model_client_uses_long_timeout_and_retries(self) -> None:
+        with patch.dict(
+            os.environ,
+            {"OLLAMA_TIMEOUT": "1800", "MODEL_MAX_RETRIES": "3", "MODEL_MAX_TOKENS": "4096"},
+        ):
+            chat = create_model("llama3.1:8b", provider="ollama")
+
+        self.assertEqual(chat.request_timeout.read, 1800.0)
+        self.assertEqual(chat.max_retries, 3)
+        self.assertEqual(chat.max_tokens, 4096)
+
+    def test_cancel_marks_job_cancelled_before_it_starts(self) -> None:
+        with TemporaryDirectory() as directory:
+            service = AgentWebService(chat_db_path=Path(directory) / "history.sqlite3")
+            request = AgentRunRequest(
+                workspace=directory,
+                task="Long task",
+                planner_model="planner-model",
+                coder_model="coder-model",
+            )
+
+            def fake_run_agent(*_args, **kwargs):
+                if kwargs["should_cancel"]():
+                    raise AgentCancelled("任务已被用户停止")
+                return []
+
+            with (
+                patch.object(service, "list_models", return_value=["planner-model", "coder-model"]),
+                patch("agent_lib.web_server.run_agent", side_effect=fake_run_agent),
+            ):
+                queued = service.queue_agent(request, "192.0.2.40")
+                service.request_cancel(queued["job_id"])
+                service.run_job(queued["job_id"])
+
+            job = service.get_job(queued["job_id"])
+            self.assertEqual(job["status"], "cancelled")
+            self.assertIn("停止", job["error"])
+            self.assertEqual(job["action_steps"][-1]["status"], "cancelled")
+
+            with self.assertRaisesRegex(ValueError, "already finished"):
+                service.request_cancel(queued["job_id"])
+
+    def test_usage_parsing_and_estimation(self) -> None:
+        from agent_lib.client import estimate_tokens, usage_from_response
+
+        modern = SimpleNamespace(
+            usage_metadata={
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "total_tokens": 15,
+            }
+        )
+        self.assertEqual(usage_from_response(modern)["total_tokens"], 15)
+        self.assertFalse(usage_from_response(modern)["estimated"])
+
+        legacy = SimpleNamespace(
+            response_metadata={
+                "token_usage": {"prompt_tokens": 7, "completion_tokens": 3}
+            }
+        )
+        self.assertEqual(usage_from_response(legacy)["total_tokens"], 10)
+        self.assertIsNone(usage_from_response(SimpleNamespace()))
+        self.assertGreaterEqual(estimate_tokens("abcdefgh" * 8), 1)
+
+    def test_job_usage_groups_calls_by_model(self) -> None:
+        with TemporaryDirectory() as directory:
+            service = AgentWebService(chat_db_path=Path(directory) / "history.sqlite3")
+            service._record_llm_call(
+                "job-usage",
+                {
+                    "id": "call-1",
+                    "role": "planner",
+                    "provider": "ollama",
+                    "model": "local-model",
+                    "prompt_tokens": 100,
+                    "completion_tokens": 50,
+                    "total_tokens": 150,
+                    "estimated": False,
+                },
+            )
+            service._record_llm_call(
+                "job-usage",
+                {
+                    "id": "call-2",
+                    "role": "coder",
+                    "provider": "deepseek",
+                    "model": "deepseek-chat",
+                    "prompt_tokens": 80,
+                    "completion_tokens": 70,
+                    "total_tokens": 150,
+                    "estimated": False,
+                },
+            )
+
+            usage = service.job_usage("job-usage")
+
+            self.assertEqual(usage["total_tokens"], 300)
+            self.assertEqual(len(usage["by_model"]), 2)
+            online = [item for item in usage["by_model"] if item["online"]]
+            self.assertEqual(len(online), 1)
+            self.assertEqual(online[0]["model"], "deepseek-chat")
+
+    def test_agent_logs_live_in_workspace_al_ai(self) -> None:
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory) / "repo"
+            workspace.mkdir()
+            service = AgentWebService(
+                chat_db_path=Path(directory) / "history.sqlite3"
+            )
+            log_path = service._agent_log_path(workspace)
+            chat_path = service._agent_log_path(None)
+
+            self.assertEqual(log_path, workspace / ".al_ai" / "agent.jsonl")
+            self.assertEqual(chat_path.parent.name, "agent_logs")
+            self.assertIn("cache", chat_path.parts)
+
+    def test_retry_requeues_failed_task(self) -> None:
+        with TemporaryDirectory() as directory:
+            service = AgentWebService(chat_db_path=Path(directory) / "history.sqlite3")
+            request = AgentRunRequest(
+                workspace=directory,
+                task="Retry me",
+                planner_model="planner-model",
+                coder_model="coder-model",
+            )
+            with (
+                patch.object(service, "list_models", return_value=["planner-model", "coder-model"]),
+                patch("agent_lib.web_server.run_agent", side_effect=RuntimeError("boom")),
+            ):
+                first = service.queue_agent(request, "192.0.2.50")
+                service.run_job(first["job_id"])
+                retried = service.queue_retry(first["job_id"], "192.0.2.50")
+
+            self.assertNotEqual(first["job_id"], retried["job_id"])
+            retried_job = service.get_job(retried["job_id"])
+            self.assertEqual(retried_job["status"], "queued")
+            self.assertEqual(retried_job["task"], "Retry me")
+            self.assertEqual(retried_job["planner_model"], "planner-model")
+            self.assertEqual(retried_job["coder_model"], "coder-model")
+            self.assertEqual(service.get_job(first["job_id"])["status"], "failed")
+
+            with self.assertRaisesRegex(ValueError, "Only failed or cancelled"):
+                service.queue_retry(retried["job_id"])
+
+    def test_action_steps_record_started_at_and_keep_it_on_update(self) -> None:
+        with TemporaryDirectory() as directory:
+            service = AgentWebService(chat_db_path=Path(directory) / "history.sqlite3")
+            request = AgentRunRequest(
+                workspace=directory,
+                task="Timing",
+                planner_model="planner-model",
+                coder_model="coder-model",
+            )
+            with patch.object(service, "list_models", return_value=["planner-model", "coder-model"]):
+                queued = service.queue_agent(request, "192.0.2.51")
+
+            base_event = {
+                "event": "action_step",
+                "step_id": "step-1",
+                "title": "Slow step",
+                "actor": "Agent",
+                "action": "working",
+            }
+            service._record_agent_event(
+                queued["job_id"],
+                {
+                    **base_event,
+                    "status": "running",
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                },
+            )
+            service._record_agent_event(
+                queued["job_id"],
+                {
+                    **base_event,
+                    "status": "completed",
+                    "action": "done",
+                    "timestamp": "2026-01-01T00:00:05+00:00",
+                },
+            )
+
+            step = service.get_job(queued["job_id"])["action_steps"][0]
+            self.assertEqual(step["started_at"], "2026-01-01T00:00:00+00:00")
+            self.assertEqual(step["updated_at"], "2026-01-01T00:00:05+00:00")
+            self.assertEqual(step["status"], "completed")
+
+    def test_workspace_search_files_skips_generated_and_hidden(self) -> None:
+        with TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / "repo"
+            (root / "pkg").mkdir(parents=True)
+            (root / "node_modules").mkdir()
+            (root / ".git").mkdir()
+            (root / "a.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "pkg" / "b.py").write_text("y = 1\n", encoding="utf-8")
+            (root / "node_modules" / "x.js").write_text("", encoding="utf-8")
+            (root / ".git" / "config").write_text("", encoding="utf-8")
+            (root / ".hidden.py").write_text("", encoding="utf-8")
+            service = AgentWebService(chat_db_path=base / "db" / "history.sqlite3")
+
+            result = service.workspace_search_files(str(root))
+
+            self.assertEqual(result["files"], ["a.py", "pkg/b.py"])
+            self.assertEqual(result["count"], 2)
+            self.assertFalse(result["truncated"])
+
+            with patch("agent_lib.web_server.MAX_WORKSPACE_SEARCH_FILES", 1):
+                truncated = service.workspace_search_files(str(root))
+            self.assertEqual(truncated["files"], ["a.py"])
+            self.assertTrue(truncated["truncated"])
+
+    def test_session_rename_delete_and_llm_call_recording(self) -> None:
+        with TemporaryDirectory() as directory:
+            service = AgentWebService(chat_db_path=Path(directory) / "history.sqlite3")
+            request = AgentChatRequest(
+                skill_id="local-file-assistant",
+                message="hello model",
+                provider="ollama",
+                model="chat-model",
+                coder_provider="ollama",
+                coder_model="coder-model",
+            )
+            with (
+                patch.object(service, "list_models", return_value=["chat-model", "coder-model"]),
+                patch(
+                    "agent_lib.web_server.invoke_with_usage",
+                    return_value=(
+                        SimpleNamespace(content="hello reply"),
+                        "hello reply",
+                        {
+                            "prompt_tokens": 120,
+                            "completion_tokens": 8,
+                            "total_tokens": 128,
+                            "estimated": False,
+                        },
+                    ),
+                ),
+            ):
+                result = service.agent_chat(request, "192.0.2.41")
+
+            calls = service.list_job_calls(result["execution_id"])
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["role"], "chat")
+            self.assertEqual(calls[0]["model"], "chat-model")
+            self.assertEqual(calls[0]["total_tokens"], 128)
+            self.assertTrue(calls[0]["response_chars"] > 0)
+
+            session = service.get_agent_chat_session(result["session_id"])
+            self.assertEqual(session["usage"]["total_tokens"], 128)
+            self.assertEqual(
+                session["usage"]["by_model"][0]["provider"], "ollama"
+            )
+            self.assertEqual(session["messages"][1]["total_tokens"], 128)
+            self.assertEqual(session["messages"][1]["model"], "chat-model")
+            self.assertFalse(session["messages"][1]["online"])
+
+            detail = service.get_job_call(result["execution_id"], calls[0]["id"])
+            self.assertIn("hello model", detail["user_prompt"])
+            self.assertEqual(detail["response"], "hello reply")
+
+            renamed = service.rename_agent_chat_session(
+                result["session_id"], "  Renamed session  "
+            )
+            self.assertEqual(renamed["title"], "Renamed session")
+            self.assertEqual(
+                service.get_agent_chat_session(result["session_id"])["title"],
+                "Renamed session",
+            )
+
+            service.delete_agent_chat_session(result["session_id"])
+            self.assertIsNone(service.get_agent_chat_session(result["session_id"]))
+
+            with self.assertRaisesRegex(ValueError, "was not found"):
+                service.delete_agent_chat_session(result["session_id"])
 
 
 if __name__ == "__main__":

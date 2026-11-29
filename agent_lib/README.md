@@ -10,7 +10,7 @@ LangChain and LangGraph:
 3. A LangGraph loop calls the coder model once per Python definition or Java type.
 4. Separate validation and apply nodes check syntax and then write the changes.
 5. A LangGraph SQLite checkpointer stores workflow state per `thread_id`, while
-   workflow metadata is appended to `.agent_logs/agent.jsonl`.
+   workflow metadata is appended to `<workspace>/.al_ai/agent.jsonl`.
 
 The index can discover several common source languages. Edits are supported for
 existing top-level Python functions/classes and top-level Java types. Java changes
@@ -41,6 +41,31 @@ By default the planner uses `deepseek-r1:8b` and the coder uses
 Override either model with `OLLAMA_PLANNER_MODEL` or `OLLAMA_CODER_MODEL` if needed.
 Model availability depends on your Ollama installation; inspect `ollama list`.
 
+Both the planner (thinking) model and the coder (execution) model can run either on
+local Ollama or on the DeepSeek API; the web UI lists every model from both providers
+in the same dropdown. Configure `DEEPSEEK_API_KEY` (and optionally
+`DEEPSEEK_BASE_URL`) to enable the online models. The CLI accepts
+`--planner-provider` / `--coder-provider` with `ollama` or `deepseek`.
+
+### Timeouts and retries
+
+Local models can take minutes to answer or to load on first use, so the read timeout
+is generous rather than the previous 120 s cap:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `OLLAMA_TIMEOUT` | `900` | Read/write timeout for local Ollama calls (seconds) |
+| `DEEPSEEK_TIMEOUT` | `300` | Read/write timeout for the DeepSeek API (seconds) |
+| `MODEL_CONNECT_TIMEOUT` | `10` | Connection timeout for both providers (seconds) |
+| `MODEL_MAX_RETRIES` | `1` | Retries for transient failures |
+| `MODEL_MAX_TOKENS` | `2048` | Reply budget; raise it for large code replacements |
+| `OLLAMA_LIST_TIMEOUT` | `30` | Timeout for listing local models (`/api/tags`) |
+| `OLLAMA_LIST_CACHE_SECONDS` | `10` | How long a successful local model list is reused |
+| `AGENT_STEP_ATTEMPTS` | `2` | Model attempts per coder step before it fails (1–4) |
+
+A timeout now fails with an actionable message that names the provider, the effective
+timeout, and the variable to raise, instead of the bare `Request timed out.` error.
+
 ## Run
 
 Start the unified FastAPI backend for `python-lib` and open the Agent page:
@@ -66,17 +91,75 @@ Every divider can be dragged to resize its panel; double-clicking a divider rest
 its default size, and the sizes are persisted in `localStorage`. `Ctrl+B` toggles the
 sidebar and `Ctrl+Alt+B` toggles the chat pane. Opening
 `/agent/?workspace=<absolute path>&file=<relative path>` deep-links straight to a
-workspace and file. The Chat pane keeps New Session
-and chat history at the top, execution steps below, and the conversation window
-at the bottom. It can list installed Ollama models, test a selected model, and
-submit an Agent task.
+workspace and file.
+
+The Chat pane follows the Copilot Chat/Agent layout: the conversation and the current
+execution timeline share one scrolling area above the input box, and the composer
+holds the `Chat`/`Agent` mode switch plus `Skill`, thinking model, and execution model
+selectors. The gear button in the composer opens provider selection, a model connection
+test, and model-list refresh. Model and mode switching is disabled while a run is active.
+Chat sessions live in a collapsible right-hand rail with eight sessions per page and
+previous/next page buttons; the toggle in the chat header hides or restores the rail and
+the choice is remembered.
+
+While a task runs, the execution header and the composer expose a **stop** button. Each
+model step records the exact request (system prompt, user prompt or chat transcript)
+and response; “查看模型请求 / 返回” opens that record in an in-page dialog, and
+“全部请求” lists every call for the run. Steps also show operation chips (file, symbol,
+method, attempt, changed files) plus the concrete error inline when a step fails.
+Chat sessions can be renamed or closed from the rail (hover a row).
+
+Retries are automatic: the HTTP client retries transient model failures
+(`MODEL_MAX_RETRIES`, default 1), an invalid planner plan is repaired with one follow-up
+call, and a coder response that fails validation is retried with the validation error
+fed back to the model (`AGENT_STEP_ATTEMPTS`, default 2). Retried steps show their
+attempt number; the final failure names the validation error instead of a generic
+“执行过程中遇到错误”.
+
+Token usage is tracked per model call and per step. Each assistant message shows the
+model that answered (local ⌂ or online ☁) plus its token count, and every message has a
+copy button. The composer shows the session total with a per-model breakdown, and the
+execution panel shows the token total for the current run plus per-step tokens. Online
+models are highlighted in amber. Usage comes from the provider response
+(`usage_metadata` / `token_usage`); if a provider returns none, a character-based
+estimate is used and marked as estimated.
+
+Each run shows a live timer in the execution header; every step shows its own elapsed
+time, and retried model calls keep their per-attempt durations. If a task fails or is
+stopped, the execution panel asks whether to **retry** (a new job with the same
+workspace, task, and models) or **finish** the execution. The page restores the last
+workspace and chat session on load unless a deep link provides them.
+
+Planner output is validated leniently where the intent is unambiguous: missing
+`instruction` fields on JavaDoc tasks are derived, and class-level
+`add_static_javadoc` tasks are expanded into one task per static method (up to 30).
+Validation errors name the offending task, and the failed Planner step shows the
+actual reason (for example `Task 1: task for X.java::foo needs a non-empty
+instruction`) instead of a generic message.
+
+The editor keeps read-only previews but now offers refresh, a slice outline, syntax
+
+The editor keeps read-only previews but now offers refresh, a slice outline, syntax
+highlighting, and minimap markers: the **切片** toggle shows every function/class/method
+(Python) or top-level type (Java) with its line range, a jump action, and a `+` button
+that adds that slice to the chat context. Python and Java keywords, strings, comments,
+numbers, and type names are highlighted; slice ranges are tinted in the code, marked in
+the minimap, and the line-number gutter stays visible.
+
+`Ctrl+P` (or the **搜索** button in the tab bar) opens a VS Code-style file search over
+the whole workspace: type to filter, use the arrow keys to select, Enter to open, Esc to
+close. In the Explorer, hovering a file or folder reveals a `+` button that adds that
+path to the Chat context as an attachment (folders are expanded by the backend within
+the attachment limits).
 The execution timeline auto-refreshes while the run is active and records
 observable Action Steps for repository indexing, Planner planning, code
 slicing, each Coder call, syntax checks, and file writes. Chat sessions also
 show their latest model/execution steps. These records are operational progress,
 not private model chain-of-thought. Run progress is persisted with local Agent
-history; detailed JSONL events are stored under the workspace's `.agent_logs`
-directory for code-maintenance tasks. The Ollama page reports
+history; detailed JSONL events are stored inside the target workspace under
+`<workspace>/.al_ai/agent.jsonl`. Chat-only skills without a workspace fall back to
+`<project>/cache/agent_logs/agent-chat.jsonl` (override with `AGENT_CACHE_DIR`). The
+Ollama page reports
 the `ollama.exe` process and API status, supports multi-turn chat with installed
 models, and saves session history in a local SQLite database. Set
 `OLLAMA_CHAT_DB` to choose a different history database path.
@@ -96,9 +179,9 @@ python start.py --action build-ui
 The root `ops.bat` menu includes **Compile React UI**. The build action runs
 `npm run build` in the React project. For the first setup, install its packages
 once with `npm --prefix agent_lib\frontend install`.
-Planner and chat models can use local Ollama or the DeepSeek API; the coder stays
-on local Ollama. Configure `DEEPSEEK_API_KEY` in the process environment to use
-the API, with optional `DEEPSEEK_BASE_URL` (defaults to `https://api.deepseek.com`).
+Planner and coder models can each use local Ollama or the DeepSeek API. Configure
+`DEEPSEEK_API_KEY` in the process environment to use the API, with optional
+`DEEPSEEK_BASE_URL` (defaults to `https://api.deepseek.com`).
 
 The Agent page offers the `本地文件问答` read-only skill and the existing
 `代码维护` skill. Select local files/folders in the page to add them to a chat;
@@ -156,8 +239,8 @@ A plan is limited to five tasks, with no duplicate targets.
 
 The `--thread-id` value is the LangGraph session key. Reuse it to continue the
 same checkpointed session and include recent task history in subsequent planning.
-If omitted, the CLI creates a new UUID. Checkpoints are stored in
-`<repo>/.agent_logs/agent_sessions.sqlite3`.
+If omitted, the CLI creates a new UUID. Checkpoints are stored in the workspace at
+`<workspace>/.al_ai/agent_sessions.sqlite3`.
 
 For alternate endpoints, session id, or a separate event log:
 

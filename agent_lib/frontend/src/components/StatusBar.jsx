@@ -41,7 +41,9 @@ export default function StatusBar({
   workspace,
   preview,
   job,
+  plannerProvider,
   plannerModel,
+  coderProvider,
   coderModel,
   modelError,
   chatVisible,
@@ -51,6 +53,7 @@ export default function StatusBar({
 }) {
   const lineCount = preview ? preview.content.split("\n").length : 0;
   const changedFiles = job?.changed_files?.length || 0;
+  const providerMark = (provider) => (provider === "deepseek" ? "☁" : "⌂");
 
   return (
     <footer className="status-bar" aria-label="状态栏">
@@ -97,9 +100,10 @@ export default function StatusBar({
         <span className="status-bar-item">{languageOf(preview?.path)}</span>
         <span
           className={`status-bar-item status-models${modelError ? " error" : ""}`}
-          title={`Planner/Chat: ${plannerModel || "未选择"} · Coder: ${coderModel || "未选择"}`}
+          title={`思考模型: ${plannerProvider || "ollama"}/${plannerModel || "未选择"} · 执行模型: ${coderProvider || "ollama"}/${coderModel || "未选择"}`}
         >
-          Ollama · {plannerModel || "无模型"} / {coderModel || "无模型"}
+          {providerMark(plannerProvider)} {plannerModel || "无模型"} /{" "}
+          {providerMark(coderProvider)} {coderModel || "无模型"}
         </span>
       </div>
     </footer>

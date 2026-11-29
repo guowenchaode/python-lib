@@ -151,3 +151,8 @@ agent_lib/static/ui/*
 !agent_lib/static/ui/index.html
 !agent_lib/static/ui/assets/
 !agent_lib/static/ui/assets/*
+# Agent runtime cache (logs, LangGraph checkpoints)
+cache/
+
+# Agent workspace logs
+.al_ai/

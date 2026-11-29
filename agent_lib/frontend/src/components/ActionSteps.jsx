@@ -1,4 +1,39 @@
 import { formatDateTime } from "../formatDateTime.js";
+import { formatDuration } from "../formatDuration.js";
+
+function stepElapsed(step, now) {
+  if (!step.started_at) return null;
+  const start = Date.parse(step.started_at);
+  if (!Number.isFinite(start)) return null;
+  const running = step.status === "running";
+  const end = running ? now : Date.parse(step.updated_at || step.started_at);
+  if (!Number.isFinite(end)) return null;
+  return Math.max(0, end - start);
+}
+
+function StepTiming({ step, now }) {
+  const elapsed = stepElapsed(step, now);
+  if (elapsed === null) return null;
+  const attempts = Array.isArray(step.details?.attempt_durations)
+    ? step.details.attempt_durations
+    : [];
+  return (
+    <div className="step-timing">
+      <span className="op-chip timing" title="从该步骤开始到现在的总耗时">
+        耗时 {formatDuration(elapsed)}
+      </span>
+      {attempts.map((milliseconds, index) => (
+        <span
+          className="op-chip attempt-time"
+          key={`${index}-${milliseconds}`}
+          title={`第 ${index + 1} 次模型请求耗时`}
+        >
+          第 {index + 1} 次 {formatDuration(milliseconds)}
+        </span>
+      ))}
+    </div>
+  );
+}
 
 function ActionDetails({ details }) {
   if (!details || !Object.keys(details).length) return null;
@@ -23,10 +58,75 @@ function ActionDetails({ details }) {
   );
 }
 
+function OperationChips({ details, onOpenFile }) {
+  if (!details) return null;
+  const chips = [];
+  if (details.task_index && details.task_count) {
+    chips.push(
+      <span className="op-chip" key="task">
+        任务 {details.task_index}/{details.task_count}
+      </span>,
+    );
+  }
+  if (details.attempt && details.attempts) {
+    chips.push(
+      <span className="op-chip" key="attempt">
+        第 {details.attempt}/{details.attempts} 次尝试
+      </span>,
+    );
+  }
+  if (details.tokens) {
+    chips.push(
+      <span className="op-chip" key="tokens">
+        {Number(details.tokens).toLocaleString()} tokens
+      </span>,
+    );
+  }
+  if (details.file) {
+    chips.push(
+      <button
+        type="button"
+        className="op-chip op-file"
+        key="file"
+        title={`在编辑器中打开 ${details.file}`}
+        onClick={() => onOpenFile?.(details.file)}
+      >
+        文件 {details.file}
+      </button>,
+    );
+  }
+  if (details.symbol) {
+    chips.push(
+      <span className="op-chip" key="symbol">
+        符号 {details.symbol}
+      </span>,
+    );
+  }
+  if (details.method) {
+    chips.push(
+      <span className="op-chip" key="method">
+        方法 {details.method}
+      </span>,
+    );
+  }
+  if (Array.isArray(details.changed_files) && details.changed_files.length) {
+    chips.push(
+      <span className="op-chip" key="changed">
+        更改 {details.changed_files.join(", ")}
+      </span>,
+    );
+  }
+  if (!chips.length) return null;
+  return <div className="step-ops">{chips}</div>;
+}
+
 export default function ActionSteps({
   job,
   showTaskPrompt = false,
   showChatPrompt = false,
+  onOpenCall,
+  onOpenFile,
+  now = Date.now(),
 }) {
   if (!job) return null;
 
@@ -48,7 +148,7 @@ export default function ActionSteps({
           <div className="execution-process-meta">
             Planner: {job.planner_provider}/{job.planner_model}
             {" · "}
-            Coder: Ollama/{job.coder_model}
+            Coder: {job.coder_provider || "ollama"}/{job.coder_model}
           </div>
         </article>
       )}
@@ -64,7 +164,21 @@ export default function ActionSteps({
           <strong className="execution-step-title">{step.title}</strong>
           <p>{step.action}</p>
           {step.model && <div className="execution-process-meta">{step.model}</div>}
+          <OperationChips details={step.details} onOpenFile={onOpenFile} />
+          <StepTiming step={step} now={now} />
+          {step.status === "failed" && step.details?.error && (
+            <p className="step-error">错误：{step.details.error}</p>
+          )}
           <ActionDetails details={step.details} />
+          {step.details?.call_id && onOpenCall && (
+            <button
+              type="button"
+              className="call-link"
+              onClick={() => onOpenCall(step.details.call_id)}
+            >
+              查看模型请求 / 返回
+            </button>
+          )}
         </article>
       ))}
       {!steps.length && (

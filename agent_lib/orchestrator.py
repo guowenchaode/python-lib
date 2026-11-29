@@ -6,6 +6,7 @@ import operator
 import os
 import re
 import tempfile
+import time
 import uuid
 from pathlib import Path
 from typing import Annotated, Any, Callable, TypedDict
@@ -13,7 +14,7 @@ from typing import Annotated, Any, Callable, TypedDict
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 
-from .client import complete, create_model
+from .client import complete, complete_with_usage, create_model
 from .event_log import EventLog
 from .java_slicer import (
     check_java_structure,
@@ -26,6 +27,7 @@ from .slicer import CodeSlice, extract_symbol
 from .syntax_check import check_syntax
 
 MAX_TASKS = 5
+MAX_EXPANDED_TASKS = 30
 MAX_INDEX_FILES = 300
 MAX_QUERY_INDEX_FILES = 24
 MAX_INDEX_CHARS = 30_000
@@ -35,6 +37,34 @@ MAX_CHANGE_PREVIEW_ROWS = 800
 MAX_CHANGE_PREVIEW_CHARS = 160_000
 DEFAULT_PLANNER_MODEL = "deepseek-r1:8b"
 DEFAULT_CODER_MODEL = "qwen2.5-coder:1.5b"
+
+
+class AgentCancelled(Exception):
+    """Raised when the user stops a running job."""
+
+
+class UnsupportedTaskError(ValueError):
+    """Planner declared the request is not a supported code change."""
+
+
+def _step_attempts() -> int:
+    """How many times one coder step may call the model before failing."""
+    raw = os.getenv("AGENT_STEP_ATTEMPTS", "2").strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return 2
+    return max(1, min(4, value))
+
+
+def default_cache_dir() -> Path:
+    """Fallback location for chat-only logs when no workspace is selected."""
+    configured = os.getenv("AGENT_CACHE_DIR", "").strip()
+    if configured:
+        return Path(configured).expanduser().resolve()
+    return Path(__file__).resolve().parent.parent / "cache"
+
+
 INDEXED_EXTENSIONS = {
     ".c",
     ".cc",
@@ -330,51 +360,22 @@ def _validate_plan(raw: str, root: Path) -> list[dict[str, str]]:
     plan = _json_object(raw)
     tasks = plan.get("tasks")
     if tasks == [] and isinstance(plan.get("unsupported_reason"), str):
-        raise ValueError(plan["unsupported_reason"])
+        raise UnsupportedTaskError(plan["unsupported_reason"])
     if not isinstance(tasks, list) or not 1 <= len(tasks) <= MAX_TASKS:
         raise ValueError(f"Plan must contain between 1 and {MAX_TASKS} tasks")
+    tasks = _expand_javadoc_class_tasks(root, tasks)
+    if len(tasks) > MAX_EXPANDED_TASKS:
+        raise ValueError(
+            f"Plan expands to {len(tasks)} tasks; the limit is {MAX_EXPANDED_TASKS}"
+        )
 
     validated = []
     seen = set()
-    for task in tasks:
-        if not isinstance(task, dict):
-            raise ValueError("Each plan task must be a JSON object")
-        filename = _safe_source_file(root, task.get("file"))
-        symbol = task.get("symbol")
-        instruction = task.get("instruction")
-        operation = task.get("operation")
-        method = task.get("method")
-        if filename.suffix.lower() != ".java":
-            method = None
-            operation = None
-        elif method is not None and not isinstance(method, str):
-            raise ValueError("Java method target must be a string")
-        if not isinstance(symbol, str) or not symbol.isidentifier():
-            raise ValueError(f"Invalid top-level symbol: {symbol!r}")
-        if not isinstance(instruction, str) or not instruction.strip():
-            raise ValueError("Each task needs a non-empty instruction")
-        key = (filename, symbol, method)
-        if key in seen:
-            raise ValueError(f"Duplicate task target: {task['file']}::{symbol}")
-        seen.add(key)
-        item = {
-            "file": str(filename),
-            "relative_file": filename.relative_to(root.resolve()).as_posix(),
-            "symbol": symbol,
-            "instruction": instruction.strip(),
-        }
-        if operation is not None:
-            if (
-                filename.suffix.lower() != ".java"
-                or operation != "add_static_javadoc"
-                or not isinstance(method, str)
-                or not method.isidentifier()
-            ):
-                raise ValueError("Invalid Java static-method documentation task")
-            item["method"] = method
-            item["operation"] = operation
-        elif method is not None:
-            raise ValueError("A Java method target requires a supported operation")
+    for task_index, task in enumerate(tasks, start=1):
+        try:
+            item = _validate_plan_task(root, task, seen)
+        except ValueError as exc:
+            raise ValueError(f"Task {task_index}: {exc}") from exc
         validated.append(item)
 
     for item in validated:
@@ -390,6 +391,89 @@ def _validate_plan(raw: str, root: Path) -> list[dict[str, str]]:
         else:
             extract_symbol(source, item["symbol"], str(path))
     return validated
+
+
+def _expand_javadoc_class_tasks(root: Path, tasks: list[Any]) -> list[Any]:
+    """Split "document every static method" class tasks into one task per method."""
+    expanded: list[Any] = []
+    for task in tasks:
+        if (
+            isinstance(task, dict)
+            and task.get("operation") == "add_static_javadoc"
+            and not task.get("method")
+        ):
+            try:
+                path = _safe_source_file(root, task.get("file"))
+                symbol = task.get("symbol")
+                if path.suffix.lower() == ".java" and isinstance(symbol, str):
+                    source = path.read_text(encoding="utf-8")
+                    methods = java_static_method_names(source, symbol, str(path))
+                else:
+                    methods = []
+            except (OSError, UnicodeError, ValueError):
+                methods = []
+            if methods:
+                for method in methods:
+                    expanded.append({**task, "method": method})
+                continue
+        expanded.append(task)
+    return expanded
+
+
+def _validate_plan_task(
+    root: Path, task: Any, seen: set[tuple[Path, str, str | None]]
+) -> dict[str, str]:
+    if not isinstance(task, dict):
+        raise ValueError("Each plan task must be a JSON object")
+    filename = _safe_source_file(root, task.get("file"))
+    symbol = task.get("symbol")
+    instruction = task.get("instruction")
+    operation = task.get("operation")
+    method = task.get("method")
+    if filename.suffix.lower() != ".java":
+        method = None
+        operation = None
+    elif method is not None and not isinstance(method, str):
+        raise ValueError("Java method target must be a string")
+    if not isinstance(symbol, str) or not symbol.isidentifier():
+        raise ValueError(f"Invalid top-level symbol: {symbol!r}")
+    if instruction is None and operation == "add_static_javadoc" and method:
+        # Models often omit "instruction" for JavaDoc-only tasks; derive one
+        # instead of rejecting an otherwise valid plan.
+        instruction = (
+            f"Add a JavaDoc comment with a usage example to the static method "
+            f"{method}"
+        )
+    if not isinstance(instruction, str) or not instruction.strip():
+        raise ValueError(
+            f"task for {filename.name}::{symbol!r} needs a non-empty instruction"
+        )
+    key = (filename, symbol, method)
+    if key in seen:
+        raise ValueError(f"Duplicate task target: {filename.name}::{symbol}")
+    seen.add(key)
+    item = {
+        "file": str(filename),
+        "relative_file": filename.relative_to(root.resolve()).as_posix(),
+        "symbol": symbol,
+        "instruction": instruction.strip(),
+    }
+    if operation is not None:
+        if (
+            filename.suffix.lower() != ".java"
+            or operation != "add_static_javadoc"
+            or not isinstance(method, str)
+            or not method.isidentifier()
+        ):
+            raise ValueError(
+                "Invalid Java static-method documentation task; "
+                "operation must be 'add_static_javadoc' with a method name"
+            )
+        item["method"] = method
+        item["operation"] = operation
+    elif method is not None:
+        raise ValueError("A Java method target requires a supported operation")
+    return item
 
 
 def _infer_static_javadoc_plan(root: Path, task_text: str) -> list[dict[str, str]]:
@@ -649,10 +733,62 @@ def build_graph(
     planner_provider: str = "ollama",
     planner_model_name: str = "Planner",
     coder_model_name: str = "Coder",
+    coder_provider: str = "ollama",
     on_file_change: Callable[[dict[str, Any]], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+    on_llm_call: Callable[[dict[str, Any]], None] | None = None,
 ):
     root = root.resolve()
     original_files: dict[str, str] = {}
+
+    def check_cancelled() -> None:
+        if should_cancel is not None and should_cancel():
+            raise AgentCancelled("任务已被用户停止")
+
+    def call_model(
+        *,
+        role: str,
+        model: Any,
+        provider: str,
+        model_name: str,
+        system: str,
+        prompt: str,
+        step_id: str,
+        call_id: str,
+    ) -> tuple[str, dict[str, Any]]:
+        check_cancelled()
+        started = time.perf_counter()
+        response: str | None = None
+        usage: dict[str, Any] | None = None
+        error: str | None = None
+        try:
+            response, usage = complete_with_usage(
+                model, system, prompt, provider=provider
+            )
+            return response, usage
+        except Exception as exc:
+            error = str(exc)
+            raise
+        finally:
+            if on_llm_call is not None:
+                on_llm_call(
+                    {
+                        "id": call_id,
+                        "job_step_id": step_id,
+                        "role": role,
+                        "provider": provider,
+                        "model": model_name,
+                        "system_prompt": system,
+                        "user_prompt": prompt,
+                        "response": response,
+                        "error": error,
+                        "duration_ms": int((time.perf_counter() - started) * 1000),
+                        "prompt_tokens": (usage or {}).get("prompt_tokens", 0),
+                        "completion_tokens": (usage or {}).get("completion_tokens", 0),
+                        "total_tokens": (usage or {}).get("total_tokens", 0),
+                        "estimated": bool((usage or {}).get("estimated", True)),
+                    }
+                )
 
     def record_action(
         step_id: str,
@@ -675,6 +811,7 @@ def build_graph(
         )
 
     def index_repository(state: AgentState) -> dict[str, Any]:
+        check_cancelled()
         step_id = str(uuid.uuid4())
         record_action(
             step_id,
@@ -714,6 +851,7 @@ def build_graph(
         }
 
     def create_plan(state: AgentState) -> dict[str, Any]:
+        check_cancelled()
         history = "\n".join(state.get("history", [])[-8:])
         prompt = (
             f"Repository root: {root}\n"
@@ -723,6 +861,7 @@ def build_graph(
             f"Current task:\n{state['task_text']}"
         )
         step_id = str(uuid.uuid4())
+        call_id = str(uuid.uuid4())
         planner_label = f"{planner_provider}:{planner_model_name}"
         record_action(
             step_id,
@@ -731,10 +870,23 @@ def build_graph(
             "Planner",
             "分析请求、选择目标文件和符号，并拆分为不超过五个可验证的小任务。",
             model=planner_label,
-            details={"provider": planner_provider, "task": state["task_text"]},
+            details={
+                "provider": planner_provider,
+                "task": state["task_text"],
+                "call_id": call_id,
+            },
         )
         try:
-            response = complete(planner_model, PLANNER_SYSTEM, prompt)
+            response, planner_usage = call_model(
+                role="planner",
+                model=planner_model,
+                provider=planner_provider,
+                model_name=planner_model_name,
+                system=PLANNER_SYSTEM,
+                prompt=prompt,
+                step_id=step_id,
+                call_id=call_id,
+            )
         except Exception as exc:
             record_action(
                 step_id,
@@ -743,13 +895,34 @@ def build_graph(
                 "Planner",
                 "Planner 模型调用失败。",
                 model=planner_label,
-                details={"error": str(exc)},
+                details={"error": str(exc), "call_id": call_id},
             )
             raise
         try:
             tasks = _validate_plan(response, root)
+        except UnsupportedTaskError as unsupported:
+            message = (
+                f"Planner 判断该请求不是可执行的代码修改任务：{unsupported}。"
+                "请在 Chat 模式提出只读问题，或改为描述具体的代码修改。"
+            )
+            record_action(
+                step_id,
+                "failed",
+                "Planner 分析并制定计划",
+                "Planner",
+                message,
+                model=planner_label,
+                details={
+                    "unsupported_reason": str(unsupported),
+                    "call_id": call_id,
+                    "tokens": planner_usage["total_tokens"],
+                    "usage": planner_usage,
+                },
+            )
+            raise UnsupportedTaskError(message) from None
         except ValueError as first_error:
             repair_step_id = str(uuid.uuid4())
+            repair_call_id = str(uuid.uuid4())
             record_action(
                 repair_step_id,
                 "running",
@@ -757,7 +930,7 @@ def build_graph(
                 "Planner",
                 "根据校验错误重新生成符合 Agent 任务结构的计划。",
                 model=planner_label,
-                details={"validation_error": str(first_error)},
+                details={"validation_error": str(first_error), "call_id": repair_call_id},
             )
             repair_prompt = (
                 f"{prompt}\n\n"
@@ -768,8 +941,15 @@ def build_graph(
                 "otherwise omit operation and method."
             )
             try:
-                corrected_response = complete(
-                    planner_model, PLANNER_SYSTEM, repair_prompt
+                corrected_response, repair_usage = call_model(
+                    role="planner-repair",
+                    model=planner_model,
+                    provider=planner_provider,
+                    model_name=planner_model_name,
+                    system=PLANNER_SYSTEM,
+                    prompt=repair_prompt,
+                    step_id=repair_step_id,
+                    call_id=repair_call_id,
                 )
                 tasks = _validate_plan(corrected_response, root)
             except Exception as repair_error:
@@ -778,9 +958,13 @@ def build_graph(
                     "failed",
                     "Planner 修正计划格式",
                     "Planner",
-                    "修正后的计划仍未通过校验。",
+                    f"修正后的计划仍未通过校验：{repair_error}",
                     model=planner_label,
-                    details={"error": str(repair_error)},
+                    details={
+                        "error": str(repair_error),
+                        "first_error": str(first_error),
+                        "call_id": repair_call_id,
+                    },
                 )
                 tasks = (
                     _infer_static_javadoc_plan(root, state["task_text"])
@@ -793,9 +977,13 @@ def build_graph(
                         "failed",
                         "Planner 分析并制定计划",
                         "Planner",
-                        "Planner 返回的计划无效，重试和受支持的恢复策略均未成功。",
+                        f"Planner 返回的计划无效：{repair_error}",
                         model=planner_label,
-                        details={"error": str(repair_error)},
+                        details={
+                            "error": str(repair_error),
+                            "first_error": str(first_error),
+                            "call_id": call_id,
+                        },
                     )
                     raise
                 log.write("plan_recovered", task_count=len(tasks))
@@ -807,7 +995,12 @@ def build_graph(
                     "Planner",
                     "修正后的计划已通过文件、符号和操作校验。",
                     model=planner_label,
-                    details={"task_count": len(tasks)},
+                    details={
+                        "task_count": len(tasks),
+                        "call_id": repair_call_id,
+                        "tokens": repair_usage["total_tokens"],
+                        "usage": repair_usage,
+                    },
                 )
         if not tasks:
             record_action(
@@ -828,11 +1021,18 @@ def build_graph(
             "Planner",
             "计划已验证，后续由 Coder 按顺序逐项实施。",
             model=planner_label,
-            details={"tasks": tasks, "task_count": len(tasks)},
+            details={
+                "tasks": tasks,
+                "task_count": len(tasks),
+                "call_id": call_id,
+                "tokens": planner_usage["total_tokens"],
+                "usage": planner_usage,
+            },
         )
         return {"plan": tasks, "current_task": 0}
 
     def implement_next(state: AgentState) -> dict[str, Any]:
+        check_cancelled()
         index = state["current_task"]
         planned = state["plan"][index]
         path = Path(planned["file"])
@@ -896,40 +1096,92 @@ def build_graph(
                 f"Available imports:\n{method_slice.imports or '(none)'}\n\n"
                 f"Method source:\n{method_slice.source}"
             )
-            coder_label = f"ollama:{coder_model_name}"
+            coder_label = f"{coder_provider}:{coder_model_name}"
             coder_step_id = str(uuid.uuid4())
-            record_action(
-                coder_step_id,
-                "running",
-                f"Coder 编写 {planned['method']} 的 JavaDoc",
-                "Coder",
-                "根据方法签名和上下文生成简洁注释与用法示例。",
-                model=coder_label,
-                details={
-                    "file": planned["relative_file"],
-                    "symbol": planned["symbol"],
-                    "method": planned["method"],
-                    "task_index": index + 1,
-                },
-            )
-            try:
-                response = complete(coder_model, JAVA_DOC_CODER_SYSTEM, doc_prompt)
-            except Exception as exc:
+            doc_attempts = _step_attempts()
+            doc_attempt_prompt = doc_prompt
+            comment = ""
+            doc_usage: dict[str, Any] | None = None
+            doc_attempt_durations: list[int] = []
+            for doc_attempt in range(1, doc_attempts + 1):
+                doc_call_id = str(uuid.uuid4())
+                doc_attempt_started = time.perf_counter()
                 record_action(
                     coder_step_id,
-                    "failed",
-                    f"Coder 编写 {planned['method']} 的 JavaDoc",
+                    "running",
+                    f"Coder 编写 {planned['method']} 的 JavaDoc"
+                    + (f"（第 {doc_attempt}/{doc_attempts} 次尝试）" if doc_attempt > 1 else ""),
                     "Coder",
-                    "Coder 模型调用失败。",
+                    "根据方法签名和上下文生成简洁注释与用法示例。"
+                    if doc_attempt == 1
+                    else "上一次返回未通过校验，已把校验错误反馈给模型并自动重试。",
                     model=coder_label,
-                    details={"error": str(exc)},
+                    details={
+                        "file": planned["relative_file"],
+                        "symbol": planned["symbol"],
+                        "method": planned["method"],
+                        "task_index": index + 1,
+                        "attempt": doc_attempt,
+                        "attempts": doc_attempts,
+                        "attempt_durations": list(doc_attempt_durations),
+                        "call_id": doc_call_id,
+                    },
                 )
-                raise
-            comment = _ensure_usage_example(
-                _comment_from_response(response),
-                planned["symbol"],
-                method_slice,
-            )
+                try:
+                    response, doc_usage = call_model(
+                        role="coder",
+                        model=coder_model,
+                        provider=coder_provider,
+                        model_name=coder_model_name,
+                        system=JAVA_DOC_CODER_SYSTEM,
+                        prompt=doc_attempt_prompt,
+                        step_id=coder_step_id,
+                        call_id=doc_call_id,
+                    )
+                    comment = _ensure_usage_example(
+                        _comment_from_response(response),
+                        planned["symbol"],
+                        method_slice,
+                    )
+                    doc_attempt_durations.append(
+                        int((time.perf_counter() - doc_attempt_started) * 1000)
+                    )
+                    break
+                except Exception as exc:
+                    doc_attempt_durations.append(
+                        int((time.perf_counter() - doc_attempt_started) * 1000)
+                    )
+                    if doc_attempt >= doc_attempts:
+                        record_action(
+                            coder_step_id,
+                            "failed",
+                            f"Coder 编写 {planned['method']} 的 JavaDoc",
+                            "Coder",
+                            f"模型返回内容未通过校验，已重试 {doc_attempts} 次仍失败：{exc}",
+                            model=coder_label,
+                            details={
+                                "file": planned["relative_file"],
+                                "method": planned["method"],
+                                "error": str(exc),
+                                "attempt": doc_attempt,
+                                "attempts": doc_attempts,
+                                "attempt_durations": list(doc_attempt_durations),
+                                "call_id": doc_call_id,
+                            },
+                        )
+                        raise ValueError(
+                            "模型返回内容未通过校验（尝试 "
+                            f"{doc_attempts} 次）：{exc}"
+                        ) from exc
+                    doc_attempt_prompt = (
+                        doc_prompt
+                        + "\n\nYour previous response was rejected.\n"
+                        + f"Validation error: {str(exc)[:500]}\n"
+                        + 'Return ONLY a JSON object: {"comment": "/** ... */"} '
+                        + "containing a short JavaDoc with an Example: line."
+                    )
+            if not comment:
+                raise ValueError("Coder did not return a usable JavaDoc comment")
             newline = "\r\n" if "\r\n" in original else "\n"
             formatted_comment = _format_javadoc(
                 comment, method_slice.indentation, newline
@@ -967,7 +1219,16 @@ def build_graph(
                 "Coder",
                 "JavaDoc 已生成并通过 Java 结构检查，暂存等待统一验证。",
                 model=coder_label,
-                details={"file": planned["relative_file"], "method": planned["method"]},
+                details={
+                    "file": planned["relative_file"],
+                    "method": planned["method"],
+                    "call_id": doc_call_id,
+                    "attempt": doc_attempt,
+                    "attempts": doc_attempts,
+                    "attempt_durations": list(doc_attempt_durations),
+                    "tokens": (doc_usage or {}).get("total_tokens", 0),
+                    "usage": doc_usage or {},
+                },
             )
             return {"pending_files": pending, "current_task": index + 1}
 
@@ -1009,43 +1270,94 @@ def build_graph(
             f"Target source (replace this definition only):\n{code_slice.source}"
         )
         coder_system = JAVA_CODER_SYSTEM if is_java else PYTHON_CODER_SYSTEM
-        coder_label = f"ollama:{coder_model_name}"
+        coder_label = f"{coder_provider}:{coder_model_name}"
         coder_step_id = str(uuid.uuid4())
-        record_action(
-            coder_step_id,
-            "running",
-            f"Coder 实施任务：{planned['relative_file']}",
-            "Coder",
-            "根据已切片的目标代码实现 Planner 指定的修改，并返回单一定义的替换内容。",
-            model=coder_label,
-            details={
-                "file": planned["relative_file"],
-                "symbol": planned["symbol"],
-                "instruction": planned["instruction"],
-                "task_index": index + 1,
-                "task_count": len(state["plan"]),
-            },
-        )
-        try:
-            response = complete(coder_model, coder_system, prompt)
-            result = _json_object(response)
-            replacement = result.get("replacement")
-            if not isinstance(replacement, str) or not replacement.strip():
-                raise ValueError("Coder response needs a non-empty replacement")
-            replacement = _validate_replacement(
-                replacement, planned["symbol"], path.suffix.lower()
-            )
-        except Exception as exc:
+        attempts = _step_attempts()
+        attempt_prompt = prompt
+        replacement = ""
+        coder_usage: dict[str, Any] | None = None
+        attempt_durations: list[int] = []
+        for attempt in range(1, attempts + 1):
+            coder_call_id = str(uuid.uuid4())
+            attempt_started = time.perf_counter()
+            title = f"Coder 实施任务：{planned['relative_file']}"
             record_action(
                 coder_step_id,
-                "failed",
-                f"Coder 实施任务：{planned['relative_file']}",
+                "running",
+                title if attempt == 1 else f"{title}（第 {attempt}/{attempts} 次尝试）",
                 "Coder",
-                "Coder 实现或替换内容校验失败。",
+                "根据已切片的目标代码实现 Planner 指定的修改，并返回单一定义的替换内容。"
+                if attempt == 1
+                else "上一次返回未通过校验，已把校验错误反馈给模型并自动重试。",
                 model=coder_label,
-                details={"file": planned["relative_file"], "error": str(exc)},
+                details={
+                    "file": planned["relative_file"],
+                    "symbol": planned["symbol"],
+                    "instruction": planned["instruction"],
+                    "task_index": index + 1,
+                    "task_count": len(state["plan"]),
+                    "attempt": attempt,
+                    "attempts": attempts,
+                    "attempt_durations": list(attempt_durations),
+                    "call_id": coder_call_id,
+                },
             )
-            raise
+            try:
+                response, coder_usage = call_model(
+                    role="coder",
+                    model=coder_model,
+                    provider=coder_provider,
+                    model_name=coder_model_name,
+                    system=coder_system,
+                    prompt=attempt_prompt,
+                    step_id=coder_step_id,
+                    call_id=coder_call_id,
+                )
+                result = _json_object(response)
+                replacement = result.get("replacement")
+                if not isinstance(replacement, str) or not replacement.strip():
+                    raise ValueError("Coder response needs a non-empty replacement")
+                replacement = _validate_replacement(
+                    replacement, planned["symbol"], path.suffix.lower()
+                )
+                attempt_durations.append(
+                    int((time.perf_counter() - attempt_started) * 1000)
+                )
+                break
+            except Exception as exc:
+                attempt_durations.append(
+                    int((time.perf_counter() - attempt_started) * 1000)
+                )
+                if attempt >= attempts:
+                    record_action(
+                        coder_step_id,
+                        "failed",
+                        title,
+                        "Coder",
+                        f"模型返回内容未通过校验，已重试 {attempts} 次仍失败：{exc}",
+                        model=coder_label,
+                        details={
+                            "file": planned["relative_file"],
+                            "symbol": planned["symbol"],
+                            "error": str(exc),
+                            "attempt": attempt,
+                            "attempts": attempts,
+                            "attempt_durations": list(attempt_durations),
+                            "call_id": coder_call_id,
+                        },
+                    )
+                    raise ValueError(
+                        f"模型返回内容未通过校验（尝试 {attempts} 次）：{exc}"
+                    ) from exc
+                attempt_prompt = (
+                    prompt
+                    + "\n\nYour previous response was rejected by validation.\n"
+                    + f"Validation error: {str(exc)[:500]}\n"
+                    + 'Return ONLY a JSON object: {"replacement": "complete replacement '
+                    + 'source for the target definition"} with no markdown fences.'
+                )
+        if not replacement:
+            raise ValueError("Coder did not return a usable replacement")
 
         if original.count(code_slice.source) != 1:
             raise ValueError(
@@ -1070,11 +1382,18 @@ def build_graph(
                 "file": planned["relative_file"],
                 "symbol": planned["symbol"],
                 "replacement_characters": len(replacement),
+                "call_id": coder_call_id,
+                "attempt": attempt,
+                "attempts": attempts,
+                "attempt_durations": list(attempt_durations),
+                "tokens": (coder_usage or {}).get("total_tokens", 0),
+                "usage": coder_usage or {},
             },
         )
         return {"pending_files": pending, "current_task": index + 1}
 
     def validate_changes(state: AgentState) -> dict[str, Any]:
+        check_cancelled()
         pending_files = state.get("pending_files", {})
         for filename, content in pending_files.items():
             path = Path(filename)
@@ -1118,6 +1437,7 @@ def build_graph(
         return {}
 
     def apply_changes(state: AgentState) -> dict[str, Any]:
+        check_cancelled()
         pending = state.get("pending_files", {})
         for filename, content in pending.items():
             path = Path(filename)
@@ -1214,7 +1534,11 @@ def run_agent(
     planner_model_name: str | None = None,
     coder_model_name: str | None = None,
     planner_provider: str = "ollama",
+    coder_provider: str = "ollama",
     on_file_change: Callable[[dict[str, Any]], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+    on_llm_call: Callable[[dict[str, Any]], None] | None = None,
+    state_dir: Path | None = None,
 ) -> list[str]:
     planner_model_name = (
         _model_name_from_env("OLLAMA_PLANNER_MODEL", DEFAULT_PLANNER_MODEL)
@@ -1228,8 +1552,11 @@ def run_agent(
     )
     if not planner_model_name or not coder_model_name:
         raise ValueError("Planner and coder model names cannot be empty")
-    if planner_provider not in {"ollama", "deepseek"}:
-        raise ValueError(f"Unsupported planner model provider: {planner_provider}")
+    planner_provider = (planner_provider or "ollama").strip().lower()
+    coder_provider = (coder_provider or "ollama").strip().lower()
+    for role, provider in (("planner", planner_provider), ("coder", coder_provider)):
+        if provider not in {"ollama", "deepseek"}:
+            raise ValueError(f"Unsupported {role} model provider: {provider}")
 
     root = root.resolve()
     log.write(
@@ -1238,6 +1565,7 @@ def run_agent(
         thread_id=thread_id,
         planner_provider=planner_provider,
         planner_model=planner_model_name,
+        coder_provider=coder_provider,
         coder_model=coder_model_name,
         request=task_text,
     )
@@ -1248,11 +1576,11 @@ def run_agent(
         status="running",
         title="初始化模型与会话",
         actor="Agent",
-        action="按配置创建 Planner 和本地 Coder 客户端，并准备会话检查点。",
+        action="按配置创建 Planner 和 Coder 客户端，并准备会话检查点。",
         model=None,
         details={
             "planner": f"{planner_provider}:{planner_model_name}",
-            "coder": f"ollama:{coder_model_name}",
+            "coder": f"{coder_provider}:{coder_model_name}",
         },
     )
     try:
@@ -1260,9 +1588,14 @@ def run_agent(
             planner_model = create_model(
                 planner_model_name, provider=planner_provider
             )
-            coder_model = create_model(coder_model_name, provider="ollama")
-            checkpoint_path = root / ".agent_logs" / "agent_sessions.sqlite3"
-            checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+            coder_model = create_model(coder_model_name, provider=coder_provider)
+            state_root = (
+                Path(state_dir).expanduser().resolve()
+                if state_dir is not None
+                else root / ".al_ai"
+            )
+            state_root.mkdir(parents=True, exist_ok=True)
+            checkpoint_path = state_root / "agent_sessions.sqlite3"
         except Exception as exc:
             log.write(
                 "action_step",
@@ -1285,7 +1618,7 @@ def run_agent(
             model=None,
             details={
                 "planner": f"{planner_provider}:{planner_model_name}",
-                "coder": f"ollama:{coder_model_name}",
+                "coder": f"{coder_provider}:{coder_model_name}",
             },
         )
         with SqliteSaver.from_conn_string(str(checkpoint_path)) as checkpointer:
@@ -1298,7 +1631,10 @@ def run_agent(
                 planner_provider=planner_provider,
                 planner_model_name=planner_model_name,
                 coder_model_name=coder_model_name,
+                coder_provider=coder_provider,
                 on_file_change=on_file_change,
+                should_cancel=should_cancel,
+                on_llm_call=on_llm_call,
             )
             result = graph.invoke(
                 {
@@ -1316,7 +1652,10 @@ def run_agent(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Plan and implement a small Python change with local Ollama models"
+        description=(
+            "Plan and implement a small change with local Ollama models or the "
+            "DeepSeek API"
+        )
     )
     parser.add_argument("--repo", type=Path, required=True, help="Target repository")
     parser.add_argument("--task", required=True, help="Requested change")
@@ -1325,9 +1664,23 @@ def main() -> int:
         help="Persistent LangGraph session id (a new id is generated if omitted)",
     )
     parser.add_argument(
+        "--planner-provider",
+        choices=["ollama", "deepseek"],
+        default="ollama",
+        help="Where the planner model runs",
+    )
+    parser.add_argument(
+        "--coder-provider",
+        choices=["ollama", "deepseek"],
+        default="ollama",
+        help="Where the coder model runs",
+    )
+    parser.add_argument("--planner-model", help="Planner model name override")
+    parser.add_argument("--coder-model", help="Coder model name override")
+    parser.add_argument(
         "--log",
         type=Path,
-        help="JSONL event log (default: <repo>/.agent_logs/agent.jsonl)",
+        help="JSONL event log (default: <repo>/.al_ai/agent.jsonl)",
     )
     args = parser.parse_args()
 
@@ -1335,11 +1688,20 @@ def main() -> int:
     if not root.is_dir():
         parser.error(f"Repository directory does not exist: {root}")
     thread_id = args.thread_id or str(uuid.uuid4())
-    log_path = args.log or root / ".agent_logs" / "agent.jsonl"
+    log_path = args.log or root / ".al_ai" / "agent.jsonl"
 
     with EventLog(log_path) as log:
         try:
-            changed = run_agent(root, args.task, log, thread_id)
+            changed = run_agent(
+                root,
+                args.task,
+                log,
+                thread_id,
+                planner_model_name=args.planner_model,
+                coder_model_name=args.coder_model,
+                planner_provider=args.planner_provider,
+                coder_provider=args.coder_provider,
+            )
         except Exception as exc:
             parser.exit(1, f"Agent failed: {exc}\n")
     print(f"Session: {thread_id}")
