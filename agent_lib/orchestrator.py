@@ -1,0 +1,1350 @@
+import argparse
+import ast
+import difflib
+import json
+import operator
+import os
+import re
+import tempfile
+import uuid
+from pathlib import Path
+from typing import Annotated, Any, Callable, TypedDict
+
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.graph import END, START, StateGraph
+
+from .client import complete, create_model
+from .event_log import EventLog
+from .java_slicer import (
+    check_java_structure,
+    extract_java_class,
+    extract_java_static_method,
+    java_static_method_names,
+    top_level_java_types,
+)
+from .slicer import CodeSlice, extract_symbol
+from .syntax_check import check_syntax
+
+MAX_TASKS = 5
+MAX_INDEX_FILES = 300
+MAX_QUERY_INDEX_FILES = 24
+MAX_INDEX_CHARS = 30_000
+MAX_INDEX_FILE_BYTES = 128_000
+MAX_INDEX_TOTAL_BYTES = 20_000_000
+MAX_CHANGE_PREVIEW_ROWS = 800
+MAX_CHANGE_PREVIEW_CHARS = 160_000
+DEFAULT_PLANNER_MODEL = "deepseek-r1:8b"
+DEFAULT_CODER_MODEL = "qwen2.5-coder:1.5b"
+INDEXED_EXTENSIONS = {
+    ".c",
+    ".cc",
+    ".cpp",
+    ".cs",
+    ".go",
+    ".h",
+    ".hpp",
+    ".java",
+    ".js",
+    ".jsx",
+    ".kt",
+    ".kts",
+    ".php",
+    ".py",
+    ".rb",
+    ".rs",
+    ".scala",
+    ".swift",
+    ".ts",
+    ".tsx",
+}
+QUERY_STOP_WORDS = {
+    "a",
+    "add",
+    "and",
+    "each",
+    "file",
+    "for",
+    "function",
+    "help",
+    "how",
+    "in",
+    "please",
+    "show",
+    "the",
+    "to",
+    "use",
+}
+IGNORED_DIRECTORIES = {
+    ".git",
+    ".venv",
+    "__pycache__",
+    ".gradle",
+    ".idea",
+    ".mypy_cache",
+    ".pytest_cache",
+    "build",
+    "dist",
+    "node_modules",
+    "out",
+    "target",
+    "venv",
+}
+
+PLANNER_SYSTEM = """You are a senior software maintainer. Analyze the requested change and
+return only a JSON object with this shape:
+{"tasks":[{"file":"relative/path.py or relative/path.java",
+"symbol":"top_level_name","method":"optional Java static method name",
+"operation":"optional add_static_javadoc","instruction":"one focused task"}]}
+Use indexed Python files with top-level functions/classes or Java files with
+top-level types. For Java tasks, the "symbol" must be the exact top-level type
+name, never a method name. For requests to document every Java static method,
+return one task per method with its name in "method", set "operation" to
+"add_static_javadoc", and use the containing type as "symbol". Do not ask the
+coder to rewrite the whole class for method documentation. For other Java tasks,
+preserve behavior while changing only what was requested. Do not select other
+languages. For Python tasks, target one top-level function or class and omit
+"method" and "operation". If no suitable Python or Java target exists, return
+{"tasks":[],"unsupported_reason":"explain why the target is unsupported"}.
+Split work into small sequential tasks, at most five. Do not include markdown or
+extra keys."""
+
+PYTHON_CODER_SYSTEM = """Implement only the requested change inside the supplied
+top-level Python function/class. Return only a JSON object:
+{"replacement":"complete replacement source for that one definition"}.
+Do not return markdown, imports, other definitions, or explanations. Keep the
+existing public API unless asked otherwise."""
+
+JAVA_CODER_SYSTEM = """Implement only the requested change inside the supplied
+top-level Java class. Return only a JSON object:
+{"replacement":"complete replacement source for that one class"}.
+Preserve annotations, imports, behavior, and public APIs. For requests to document
+static methods, add concise JavaDoc comments explaining parameters, return value,
+and a short usage example for every static method. Do not return markdown or
+definitions outside the selected class."""
+
+JAVA_DOC_CODER_SYSTEM = """Write only a concise JavaDoc comment for the supplied
+static Java method. Return one JSON object: {"comment":"complete JavaDoc comment"}.
+Include a short usage example. Document parameters and return value when applicable.
+Do not return the method, markdown fences, or any explanation outside the comment."""
+
+
+class AgentState(TypedDict, total=False):
+    repo_root: str
+    task_text: str
+    repository_index: str
+    plan: list[dict[str, str]]
+    current_task: int
+    pending_files: dict[str, str]
+    changed_files: list[str]
+    history: Annotated[list[str], operator.add]
+
+
+def _json_object(text: str) -> dict[str, Any]:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.split("\n", 1)[-1]
+        if cleaned.endswith("```"):
+            cleaned = cleaned[:-3].strip()
+    value = json.loads(cleaned)
+    if not isinstance(value, dict):
+        raise ValueError("Model response must be a JSON object")
+    return value
+
+
+def _normalize_model_name(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+        value = value[1:-1].strip()
+    return value
+
+
+def _model_name_from_env(name: str, default: str) -> str:
+    return _normalize_model_name(os.getenv(name, default))
+
+
+def _safe_source_file(root: Path, value: Any) -> Path:
+    if not isinstance(value, str) or not value:
+        raise ValueError("Plan file must be a non-empty relative path")
+    requested = Path(value)
+    # if requested.is_absolute():
+        # raise ValueError(f"Absolute paths are not allowed: {value}")
+
+    resolved_root = root.resolve()
+    resolved = (resolved_root / requested).resolve()
+    try:
+        resolved.relative_to(resolved_root)
+    except ValueError as exc:
+        raise ValueError(f"Path escapes the repository: {value}") from exc
+    if resolved.suffix.lower() not in {".py", ".java"} or not resolved.is_file():
+        raise ValueError(
+            f"Plan target must be an existing Python or Java file: {value}"
+        )
+    return resolved
+
+
+def _query_terms(query: str) -> list[str]:
+    camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", query)
+    tokens = re.findall(r"[^\W_]+", query.casefold(), flags=re.UNICODE)
+    tokens.extend(
+        re.findall(r"[^\W_]+", camel_split.casefold(), flags=re.UNICODE)
+    )
+    return list(
+        dict.fromkeys(
+            token
+            for token in tokens
+            if len(token) > 1 and token not in QUERY_STOP_WORDS
+        )
+    )
+
+
+def _symbols_for_file(path: Path, source: str) -> str:
+    if path.suffix.lower() == ".py":
+        try:
+            tree = ast.parse(source.removeprefix("\ufeff"), filename=str(path))
+        except SyntaxError:
+            return "(syntax error or truncated source)"
+        names = [
+            node.name
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        ]
+        return "top-level definitions: " + (
+            ", ".join(names) or "(none)"
+        )
+
+    if path.suffix.lower() == ".java":
+        class_names = re.findall(
+            r"\b(?:class|interface|enum|record)\s+([A-Za-z_$][\w$]*)", source
+        )
+        static_methods = re.findall(
+            r"\bstatic\s+(?:<[^>]+>\s+)?[\w$<>,.? \[\]]+\s+([A-Za-z_$][\w$]*)\s*\(",
+            source,
+        )
+        return (
+            f"top-level types: {', '.join(dict.fromkeys(class_names)) or '(none)'}; "
+            f"static methods: {', '.join(dict.fromkeys(static_methods)) or '(none)'}"
+        )
+    return ""
+
+
+def _repository_index(root: Path, query: str = "") -> str:
+    """Build a bounded, query-ranked source index for planner file selection."""
+    terms = _query_terms(query)
+    candidates: list[tuple[int, str, str]] = []
+    total_bytes = 0
+
+    for current, directories, filenames in os.walk(root):
+        directories[:] = sorted(
+            name for name in directories if name not in IGNORED_DIRECTORIES
+        )
+        for filename in sorted(filenames):
+            path = Path(current) / filename
+            if path.suffix.lower() not in INDEXED_EXTENSIONS:
+                continue
+
+            relative = path.relative_to(root).as_posix()
+            try:
+                size = path.stat().st_size
+                if total_bytes >= MAX_INDEX_TOTAL_BYTES:
+                    source = ""
+                    truncated = True
+                else:
+                    read_size = min(
+                        size,
+                        MAX_INDEX_FILE_BYTES,
+                        MAX_INDEX_TOTAL_BYTES - total_bytes,
+                    )
+                    with path.open("rb") as source_file:
+                        source = source_file.read(read_size).decode(
+                            "utf-8-sig", errors="replace"
+                        )
+                    total_bytes += read_size
+                    truncated = read_size < size
+            except OSError as exc:
+                candidates.append((0, relative, f"{relative}: read error ({exc})"))
+                continue
+
+            folded_path = relative.casefold()
+            folded_source = source.casefold()
+            matched_terms = [
+                term
+                for term in terms
+                if term in folded_path or term in folded_source
+            ]
+            score = sum(
+                (8 if term in folded_path else 0)
+                + (2 if term in folded_source else 0)
+                for term in matched_terms
+            )
+            symbol_text = _symbols_for_file(path, source)
+            details = [path.suffix.lower().lstrip(".")]
+            if symbol_text:
+                details.append(symbol_text)
+            if matched_terms:
+                details.append(f"matched: {', '.join(matched_terms)}")
+                snippets = []
+                for line_number, line in enumerate(source.splitlines(), start=1):
+                    if any(term in line.casefold() for term in matched_terms):
+                        snippets.append(f"{line_number}: {line.strip()[:180]}")
+                        if len(snippets) == 3:
+                            break
+                if snippets:
+                    details.append("context: " + " | ".join(snippets))
+            if truncated:
+                details.append("content truncated")
+            candidates.append(
+                (score, relative, f"{relative} [{'; '.join(details)}]")
+            )
+
+    if not candidates:
+        raise ValueError(f"No supported source files found under {root}")
+
+    candidates.sort(key=lambda item: (-item[0], item[1].casefold()))
+    if terms:
+        relevant = [item for item in candidates if item[0] > 0]
+        selected = (
+            relevant[:MAX_QUERY_INDEX_FILES]
+            if relevant
+            else candidates[:MAX_QUERY_INDEX_FILES]
+        )
+        omitted = len(relevant) - len(selected)
+    else:
+        selected = candidates[:MAX_INDEX_FILES]
+        omitted = len(candidates) - len(selected)
+    entries = [item[2] for item in selected]
+    if omitted > 0:
+        entries.append(f"... {omitted} lower-ranked files omitted")
+
+    bounded_entries = []
+    total_chars = 0
+    for entry in entries:
+        if total_chars + len(entry) + 1 > MAX_INDEX_CHARS:
+            bounded_entries.append("... index truncated by character limit")
+            break
+        bounded_entries.append(entry)
+        total_chars += len(entry) + 1
+    return "\n".join(bounded_entries)
+
+
+def _validate_plan(raw: str, root: Path) -> list[dict[str, str]]:
+    plan = _json_object(raw)
+    tasks = plan.get("tasks")
+    if tasks == [] and isinstance(plan.get("unsupported_reason"), str):
+        raise ValueError(plan["unsupported_reason"])
+    if not isinstance(tasks, list) or not 1 <= len(tasks) <= MAX_TASKS:
+        raise ValueError(f"Plan must contain between 1 and {MAX_TASKS} tasks")
+
+    validated = []
+    seen = set()
+    for task in tasks:
+        if not isinstance(task, dict):
+            raise ValueError("Each plan task must be a JSON object")
+        filename = _safe_source_file(root, task.get("file"))
+        symbol = task.get("symbol")
+        instruction = task.get("instruction")
+        operation = task.get("operation")
+        method = task.get("method")
+        if filename.suffix.lower() != ".java":
+            method = None
+            operation = None
+        elif method is not None and not isinstance(method, str):
+            raise ValueError("Java method target must be a string")
+        if not isinstance(symbol, str) or not symbol.isidentifier():
+            raise ValueError(f"Invalid top-level symbol: {symbol!r}")
+        if not isinstance(instruction, str) or not instruction.strip():
+            raise ValueError("Each task needs a non-empty instruction")
+        key = (filename, symbol, method)
+        if key in seen:
+            raise ValueError(f"Duplicate task target: {task['file']}::{symbol}")
+        seen.add(key)
+        item = {
+            "file": str(filename),
+            "relative_file": filename.relative_to(root.resolve()).as_posix(),
+            "symbol": symbol,
+            "instruction": instruction.strip(),
+        }
+        if operation is not None:
+            if (
+                filename.suffix.lower() != ".java"
+                or operation != "add_static_javadoc"
+                or not isinstance(method, str)
+                or not method.isidentifier()
+            ):
+                raise ValueError("Invalid Java static-method documentation task")
+            item["method"] = method
+            item["operation"] = operation
+        elif method is not None:
+            raise ValueError("A Java method target requires a supported operation")
+        validated.append(item)
+
+    for item in validated:
+        path = Path(item["file"])
+        source = path.read_text(encoding="utf-8")
+        if path.suffix.lower() == ".java":
+            if item.get("operation") == "add_static_javadoc":
+                extract_java_static_method(
+                    source, item["symbol"], item["method"], str(path)
+                )
+            else:
+                extract_java_class(source, item["symbol"], str(path))
+        else:
+            extract_symbol(source, item["symbol"], str(path))
+    return validated
+
+
+def _infer_static_javadoc_plan(root: Path, task_text: str) -> list[dict[str, str]]:
+    """Recover a malformed bulk JavaDoc plan for an explicitly named Java file."""
+    folded_task = task_text.casefold()
+    if (
+        "static" not in folded_task
+        or not re.search(r"\b(each|every|all)\b", folded_task)
+        or not re.search(r"\b(comment|document|javadoc)\w*\b", folded_task)
+    ):
+        return []
+
+    mentioned_names = {
+        name.casefold()
+        for name in re.findall(r"\b[A-Z][A-Za-z0-9_$]*\b", task_text)
+    }
+    if not mentioned_names:
+        return []
+
+    matches: list[tuple[Path, str, str]] = []
+    for current, directories, filenames in os.walk(root):
+        directories[:] = sorted(
+            name for name in directories if name not in IGNORED_DIRECTORIES
+        )
+        for filename in filenames:
+            path = Path(current) / filename
+            if (
+                path.suffix.lower() != ".java"
+                or path.stem.casefold() not in mentioned_names
+            ):
+                continue
+            try:
+                source = path.read_text(encoding="utf-8")
+                matching_types = [
+                    name
+                    for name in top_level_java_types(source, str(path))
+                    if name.casefold() in mentioned_names
+                ]
+            except (OSError, SyntaxError):
+                continue
+            if len(matching_types) == 1:
+                matches.append((path, matching_types[0], source))
+
+    if len(matches) != 1:
+        return []
+
+    path, class_name, source = matches[0]
+    safe_path = _safe_source_file(root, path.relative_to(root).as_posix())
+    tasks = []
+    for method_name in java_static_method_names(source, class_name, str(path)):
+        method = extract_java_static_method(
+            source, class_name, method_name, str(path)
+        )
+        if _has_usage_example(method.javadoc or ""):
+            continue
+        tasks.append(
+            {
+                "file": str(safe_path),
+                "relative_file": safe_path.relative_to(root.resolve()).as_posix(),
+                "symbol": class_name,
+                "method": method_name,
+                "operation": "add_static_javadoc",
+                "instruction": task_text.strip(),
+            }
+        )
+    return tasks if len(tasks) <= MAX_TASKS else []
+
+
+def _validate_replacement(source: str, symbol: str, suffix: str) -> str:
+    if suffix.lower() == ".java":
+        normalized = source.strip()
+        if normalized.startswith("```"):
+            lines = normalized.splitlines()
+            if len(lines) >= 3 and lines[-1].strip() == "```":
+                normalized = "\n".join(lines[1:-1]).strip()
+        types = top_level_java_types(normalized)
+        if types.count(symbol) != 1:
+            raise ValueError(
+                f"Java replacement must contain exactly one top-level type "
+                f"{symbol!r}; found: {', '.join(types) or '(none)'}"
+            )
+        return extract_java_class(normalized, symbol).source
+
+    tree = ast.parse(source.removeprefix("\ufeff"))
+    if len(tree.body) != 1:
+        raise ValueError("Replacement must contain exactly one top-level definition")
+    node = tree.body[0]
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        raise ValueError("Replacement must be a function, async function, or class")
+    if node.name != symbol:
+        raise ValueError(f"Replacement defines {node.name!r}, expected {symbol!r}")
+    return source
+
+
+def _validate_javadoc(comment: str) -> str:
+    normalized = comment.strip()
+    if normalized.startswith("```"):
+        lines = normalized.splitlines()
+        if len(lines) >= 3 and lines[-1].strip() == "```":
+            normalized = "\n".join(lines[1:-1]).strip()
+    if not normalized.startswith("/**") or not normalized.endswith("*/"):
+        raise ValueError("Coder response must contain one complete JavaDoc comment")
+    if normalized.count("/**") != 1 or normalized.count("*/") != 1:
+        raise ValueError("Coder response must contain exactly one JavaDoc comment")
+    return normalized
+
+
+def _comment_from_response(response: str) -> str:
+    try:
+        result = _json_object(response)
+    except json.JSONDecodeError:
+        match = re.search(r"/\*\*.*?\*/", response, flags=re.DOTALL)
+        if match is None:
+            raise ValueError(
+                "Coder response must contain a JavaDoc comment"
+            ) from None
+        comment = match.group(0)
+    else:
+        comment = result.get("comment")
+    if not isinstance(comment, str):
+        raise ValueError("Coder response needs a JavaDoc comment")
+    return _validate_javadoc(comment)
+
+
+def _has_usage_example(comment: str) -> bool:
+    return bool(re.search(r"\b(?:example|usage)\s*:", comment, re.IGNORECASE))
+
+
+def _usage_example(class_name: str, method: Any) -> str:
+    signature = method.source.split("{", 1)[0]
+    parameter_match = re.search(
+        rf"\b{re.escape(method.name)}\s*\((.*?)\)", signature, re.DOTALL
+    )
+    parameters = parameter_match.group(1).strip() if parameter_match else ""
+    arguments = []
+    if parameters:
+        for parameter in re.split(r",\s*(?![^<]*>)", parameters):
+            identifiers = re.findall(r"[A-Za-z_$][\w$]*", parameter)
+            if identifiers:
+                arguments.append(identifiers[-1])
+    qualifier = "" if re.search(r"\bprivate\b", signature) else f"{class_name}."
+    return f"Example: {qualifier}{method.name}({', '.join(arguments)});"
+
+
+def _ensure_usage_example(comment: str, class_name: str, method: Any) -> str:
+    if _has_usage_example(comment):
+        return comment
+    example = _usage_example(class_name, method)
+    return comment[:-2].rstrip() + f"\n * {example}\n */"
+
+
+def _format_javadoc(comment: str, indentation: str, newline: str) -> str:
+    body = comment[3:-2].strip().splitlines()
+    lines = [indentation + "/**"]
+    for line in body:
+        content = line.strip()
+        if content.startswith("*"):
+            content = content[1:].lstrip()
+        lines.append(indentation + (" * " + content if content else " *"))
+    lines.append(indentation + " */")
+    return newline.join(lines) + newline
+
+
+def _atomic_write(path: Path, content: str) -> None:
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary:
+            temporary.write(content)
+            temporary_path = Path(temporary.name)
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path is not None and temporary_path.exists():
+            temporary_path.unlink()
+
+
+def _build_file_change(path: str, original: str, updated: str) -> dict[str, Any]:
+    old_lines = original.splitlines()
+    new_lines = updated.splitlines()
+    matcher = difflib.SequenceMatcher(None, old_lines, new_lines)
+    hunks = []
+    row_count = 0
+    character_count = 0
+    truncated = False
+
+    def line(lines: list[str], index: int, kind: str) -> dict[str, Any]:
+        return {"number": index + 1, "text": lines[index], "kind": kind}
+
+    for group in matcher.get_grouped_opcodes(3):
+        first = group[0]
+        last = group[-1]
+        hunk = {
+            "old_start": first[1] + 1 if first[1] < last[2] else first[1],
+            "old_count": last[2] - first[1],
+            "new_start": first[3] + 1 if first[3] < last[4] else first[3],
+            "new_count": last[4] - first[3],
+            "rows": [],
+        }
+        for operation, old_start, old_end, new_start, new_end in group:
+            if operation == "equal":
+                pairs = [
+                    (line(old_lines, old_index, "context"), line(new_lines, new_index, "context"))
+                    for old_index, new_index in zip(range(old_start, old_end), range(new_start, new_end))
+                ]
+            else:
+                old_kind = "removed" if operation in {"delete", "replace"} else None
+                new_kind = "added" if operation in {"insert", "replace"} else None
+                pairs = []
+                for offset in range(max(old_end - old_start, new_end - new_start)):
+                    left = (
+                        line(old_lines, old_start + offset, old_kind)
+                        if old_kind and old_start + offset < old_end
+                        else None
+                    )
+                    right = (
+                        line(new_lines, new_start + offset, new_kind)
+                        if new_kind and new_start + offset < new_end
+                        else None
+                    )
+                    pairs.append((left, right))
+
+            for left, right in pairs:
+                row_size = sum(len(item["text"]) for item in (left, right) if item)
+                if (
+                    row_count >= MAX_CHANGE_PREVIEW_ROWS
+                    or character_count + row_size > MAX_CHANGE_PREVIEW_CHARS
+                ):
+                    truncated = True
+                    break
+                hunk["rows"].append({"left": left, "right": right})
+                row_count += 1
+                character_count += row_size
+            if truncated:
+                break
+
+        if hunk["rows"]:
+            hunks.append(hunk)
+        if truncated:
+            break
+
+    return {"path": path, "hunks": hunks, "truncated": truncated}
+
+
+def build_graph(
+    root: Path,
+    planner_model: Any,
+    coder_model: Any,
+    log: EventLog,
+    checkpointer: Any,
+    planner_provider: str = "ollama",
+    planner_model_name: str = "Planner",
+    coder_model_name: str = "Coder",
+    on_file_change: Callable[[dict[str, Any]], None] | None = None,
+):
+    root = root.resolve()
+    original_files: dict[str, str] = {}
+
+    def record_action(
+        step_id: str,
+        status: str,
+        title: str,
+        actor: str,
+        action: str,
+        model: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        log.write(
+            "action_step",
+            step_id=step_id,
+            status=status,
+            title=title,
+            actor=actor,
+            action=action,
+            model=model,
+            details=details or {},
+        )
+
+    def index_repository(state: AgentState) -> dict[str, Any]:
+        step_id = str(uuid.uuid4())
+        record_action(
+            step_id,
+            "running",
+            "索引工作区",
+            "Agent",
+            "扫描受支持的源码文件并生成任务相关的代码索引。",
+            details={"workspace": str(root)},
+        )
+        try:
+            repository_index = _repository_index(root, state["task_text"])
+        except Exception as exc:
+            record_action(
+                step_id,
+                "failed",
+                "索引工作区",
+                "Agent",
+                "扫描源码时失败。",
+                details={"error": str(exc)},
+            )
+            raise
+        log.write("repository_indexed", repository=root.as_posix())
+        record_action(
+            step_id,
+            "completed",
+            "索引工作区",
+            "Agent",
+            "工作区源码索引已生成。",
+            details={"indexed_characters": len(repository_index)},
+        )
+        return {
+            "repository_index": repository_index,
+            "plan": [],
+            "current_task": 0,
+            "pending_files": {},
+            "changed_files": [],
+        }
+
+    def create_plan(state: AgentState) -> dict[str, Any]:
+        history = "\n".join(state.get("history", [])[-8:])
+        prompt = (
+            f"Repository root: {root}\n"
+            f"Query-ranked source file index (editable targets are Python or Java):\n"
+            f"{state['repository_index']}\n\n"
+            f"Recent session history:\n{history or '(new session)'}\n\n"
+            f"Current task:\n{state['task_text']}"
+        )
+        step_id = str(uuid.uuid4())
+        planner_label = f"{planner_provider}:{planner_model_name}"
+        record_action(
+            step_id,
+            "running",
+            "Planner 分析并制定计划",
+            "Planner",
+            "分析请求、选择目标文件和符号，并拆分为不超过五个可验证的小任务。",
+            model=planner_label,
+            details={"provider": planner_provider, "task": state["task_text"]},
+        )
+        try:
+            response = complete(planner_model, PLANNER_SYSTEM, prompt)
+        except Exception as exc:
+            record_action(
+                step_id,
+                "failed",
+                "Planner 分析并制定计划",
+                "Planner",
+                "Planner 模型调用失败。",
+                model=planner_label,
+                details={"error": str(exc)},
+            )
+            raise
+        try:
+            tasks = _validate_plan(response, root)
+        except ValueError as first_error:
+            repair_step_id = str(uuid.uuid4())
+            record_action(
+                repair_step_id,
+                "running",
+                "Planner 修正计划格式",
+                "Planner",
+                "根据校验错误重新生成符合 Agent 任务结构的计划。",
+                model=planner_label,
+                details={"validation_error": str(first_error)},
+            )
+            repair_prompt = (
+                f"{prompt}\n\n"
+                "The previous plan was rejected by validation. "
+                f"Validation error: {str(first_error)[:500]}\n"
+                "Return a corrected JSON plan. Only use operation "
+                "'add_static_javadoc' for a Java file with a static method target; "
+                "otherwise omit operation and method."
+            )
+            try:
+                corrected_response = complete(
+                    planner_model, PLANNER_SYSTEM, repair_prompt
+                )
+                tasks = _validate_plan(corrected_response, root)
+            except Exception as repair_error:
+                record_action(
+                    repair_step_id,
+                    "failed",
+                    "Planner 修正计划格式",
+                    "Planner",
+                    "修正后的计划仍未通过校验。",
+                    model=planner_label,
+                    details={"error": str(repair_error)},
+                )
+                tasks = (
+                    _infer_static_javadoc_plan(root, state["task_text"])
+                    if isinstance(repair_error, ValueError)
+                    else []
+                )
+                if not tasks:
+                    record_action(
+                        step_id,
+                        "failed",
+                        "Planner 分析并制定计划",
+                        "Planner",
+                        "Planner 返回的计划无效，重试和受支持的恢复策略均未成功。",
+                        model=planner_label,
+                        details={"error": str(repair_error)},
+                    )
+                    raise
+                log.write("plan_recovered", task_count=len(tasks))
+            else:
+                record_action(
+                    repair_step_id,
+                    "completed",
+                    "Planner 修正计划格式",
+                    "Planner",
+                    "修正后的计划已通过文件、符号和操作校验。",
+                    model=planner_label,
+                    details={"task_count": len(tasks)},
+                )
+        if not tasks:
+            record_action(
+                step_id,
+                "failed",
+                "Planner 分析并制定计划",
+                "Planner",
+                "Planner 没有提供可执行任务。",
+                model=planner_label,
+                details={"error": "The plan contains no executable tasks"},
+            )
+            raise ValueError("Planner returned no executable tasks")
+        log.write("plan_created", task_count=len(tasks))
+        record_action(
+            step_id,
+            "completed",
+            "Planner 分析并制定计划",
+            "Planner",
+            "计划已验证，后续由 Coder 按顺序逐项实施。",
+            model=planner_label,
+            details={"tasks": tasks, "task_count": len(tasks)},
+        )
+        return {"plan": tasks, "current_task": 0}
+
+    def implement_next(state: AgentState) -> dict[str, Any]:
+        index = state["current_task"]
+        planned = state["plan"][index]
+        path = Path(planned["file"])
+        pending = dict(state.get("pending_files", {}))
+        original = pending.get(str(path))
+        if original is None:
+            with path.open("r", encoding="utf-8", newline="") as source_file:
+                original = source_file.read()
+        is_java = path.suffix.lower() == ".java"
+        slice_step_id = str(uuid.uuid4())
+        slice_title = f"切片目标代码：{planned['relative_file']} / {planned['symbol']}"
+        record_action(
+            slice_step_id,
+            "running",
+            slice_title,
+            "Agent",
+            "从目标文件提取 Planner 指定的符号及其必要上下文。",
+            details={
+                "file": planned["relative_file"],
+                "symbol": planned["symbol"],
+                "task_index": index + 1,
+                "task_count": len(state["plan"]),
+            },
+        )
+        if planned.get("operation") == "add_static_javadoc":
+            method_slice = extract_java_static_method(
+                original,
+                planned["symbol"],
+                planned["method"],
+                str(path),
+            )
+            if _has_usage_example(method_slice.javadoc or ""):
+                log.write(
+                    "task_skipped",
+                    file=planned["relative_file"],
+                    method=planned["method"],
+                    reason="already_documented",
+                )
+                record_action(
+                    slice_step_id,
+                    "completed",
+                    slice_title,
+                    "Agent",
+                    "目标方法已有用法示例，跳过重复修改。",
+                    details={"file": planned["relative_file"], "method": planned["method"]},
+                )
+                return {"current_task": index + 1}
+            record_action(
+                slice_step_id,
+                "completed",
+                slice_title,
+                "Agent",
+                "已提取目标 Java 静态方法及导入信息。",
+                details={"file": planned["relative_file"], "method": planned["method"]},
+            )
+            doc_prompt = (
+                f"Task: {planned['instruction']}\n"
+                f"File: {planned['relative_file']}\n"
+                f"Containing type: {planned['symbol']}\n"
+                f"Static method: {planned['method']}\n"
+                f"Available imports:\n{method_slice.imports or '(none)'}\n\n"
+                f"Method source:\n{method_slice.source}"
+            )
+            coder_label = f"ollama:{coder_model_name}"
+            coder_step_id = str(uuid.uuid4())
+            record_action(
+                coder_step_id,
+                "running",
+                f"Coder 编写 {planned['method']} 的 JavaDoc",
+                "Coder",
+                "根据方法签名和上下文生成简洁注释与用法示例。",
+                model=coder_label,
+                details={
+                    "file": planned["relative_file"],
+                    "symbol": planned["symbol"],
+                    "method": planned["method"],
+                    "task_index": index + 1,
+                },
+            )
+            try:
+                response = complete(coder_model, JAVA_DOC_CODER_SYSTEM, doc_prompt)
+            except Exception as exc:
+                record_action(
+                    coder_step_id,
+                    "failed",
+                    f"Coder 编写 {planned['method']} 的 JavaDoc",
+                    "Coder",
+                    "Coder 模型调用失败。",
+                    model=coder_label,
+                    details={"error": str(exc)},
+                )
+                raise
+            comment = _ensure_usage_example(
+                _comment_from_response(response),
+                planned["symbol"],
+                method_slice,
+            )
+            newline = "\r\n" if "\r\n" in original else "\n"
+            formatted_comment = _format_javadoc(
+                comment, method_slice.indentation, newline
+            )
+            if method_slice.javadoc_start is not None:
+                comment_line_start = original.rfind(
+                    "\n", 0, method_slice.javadoc_start
+                ) + 1
+                comment_end = method_slice.javadoc_end
+                if original.startswith(newline, comment_end):
+                    comment_end += len(newline)
+                updated = (
+                    original[:comment_line_start]
+                    + formatted_comment
+                    + original[comment_end:]
+                )
+            else:
+                updated = (
+                    original[: method_slice.insertion_offset]
+                    + formatted_comment
+                    + original[method_slice.insertion_offset :]
+                )
+            check_java_structure(updated, str(path))
+            pending[str(path)] = updated
+            original_files.setdefault(str(path), original)
+            log.write(
+                "task_documented",
+                file=planned["relative_file"],
+                method=planned["method"],
+            )
+            record_action(
+                coder_step_id,
+                "completed",
+                f"Coder 编写 {planned['method']} 的 JavaDoc",
+                "Coder",
+                "JavaDoc 已生成并通过 Java 结构检查，暂存等待统一验证。",
+                model=coder_label,
+                details={"file": planned["relative_file"], "method": planned["method"]},
+            )
+            return {"pending_files": pending, "current_task": index + 1}
+
+        try:
+            if is_java:
+                code_slice = extract_java_class(
+                    original, planned["symbol"], str(path)
+                )
+            else:
+                code_slice = extract_symbol(
+                    original, planned["symbol"], str(path)
+                )
+        except Exception as exc:
+            record_action(
+                slice_step_id,
+                "failed",
+                slice_title,
+                "Agent",
+                "提取目标符号失败。",
+                details={"file": planned["relative_file"], "error": str(exc)},
+            )
+            raise
+        record_action(
+            slice_step_id,
+            "completed",
+            slice_title,
+            "Agent",
+            "目标符号已提取，Coder 只会收到该定义及必要导入。",
+            details={
+                "file": planned["relative_file"],
+                "symbol": planned["symbol"],
+                "source_characters": len(code_slice.source),
+            },
+        )
+        prompt = (
+            f"Task {index + 1}/{len(state['plan'])}: {planned['instruction']}\n"
+            f"File: {planned['relative_file']}\n"
+            f"Available imports:\n{code_slice.imports or '(none)'}\n\n"
+            f"Target source (replace this definition only):\n{code_slice.source}"
+        )
+        coder_system = JAVA_CODER_SYSTEM if is_java else PYTHON_CODER_SYSTEM
+        coder_label = f"ollama:{coder_model_name}"
+        coder_step_id = str(uuid.uuid4())
+        record_action(
+            coder_step_id,
+            "running",
+            f"Coder 实施任务：{planned['relative_file']}",
+            "Coder",
+            "根据已切片的目标代码实现 Planner 指定的修改，并返回单一定义的替换内容。",
+            model=coder_label,
+            details={
+                "file": planned["relative_file"],
+                "symbol": planned["symbol"],
+                "instruction": planned["instruction"],
+                "task_index": index + 1,
+                "task_count": len(state["plan"]),
+            },
+        )
+        try:
+            response = complete(coder_model, coder_system, prompt)
+            result = _json_object(response)
+            replacement = result.get("replacement")
+            if not isinstance(replacement, str) or not replacement.strip():
+                raise ValueError("Coder response needs a non-empty replacement")
+            replacement = _validate_replacement(
+                replacement, planned["symbol"], path.suffix.lower()
+            )
+        except Exception as exc:
+            record_action(
+                coder_step_id,
+                "failed",
+                f"Coder 实施任务：{planned['relative_file']}",
+                "Coder",
+                "Coder 实现或替换内容校验失败。",
+                model=coder_label,
+                details={"file": planned["relative_file"], "error": str(exc)},
+            )
+            raise
+
+        if original.count(code_slice.source) != 1:
+            raise ValueError(
+                f"Target source is not unique in {planned['relative_file']}"
+            )
+        pending[str(path)] = original.replace(code_slice.source, replacement, 1)
+        original_files.setdefault(str(path), original)
+        log.write(
+            "task_implemented",
+            index=index + 1,
+            file=planned["relative_file"],
+            symbol=planned["symbol"],
+        )
+        record_action(
+            coder_step_id,
+            "completed",
+            f"Coder 实施任务：{planned['relative_file']}",
+            "Coder",
+            "替换内容通过定义完整性校验，已暂存，尚未写入工作区。",
+            model=coder_label,
+            details={
+                "file": planned["relative_file"],
+                "symbol": planned["symbol"],
+                "replacement_characters": len(replacement),
+            },
+        )
+        return {"pending_files": pending, "current_task": index + 1}
+
+    def validate_changes(state: AgentState) -> dict[str, Any]:
+        pending_files = state.get("pending_files", {})
+        for filename, content in pending_files.items():
+            path = Path(filename)
+            step_id = str(uuid.uuid4())
+            record_action(
+                step_id,
+                "running",
+                f"语法检查：{path.name}",
+                "Agent",
+                "检查暂存文件的语法/结构，全部通过前不会写入文件。",
+                details={"file": path.relative_to(root).as_posix()},
+            )
+            try:
+                if path.suffix.lower() == ".java":
+                    check_java_structure(content, filename)
+                else:
+                    check_syntax(content, filename)
+            except Exception as exc:
+                record_action(
+                    step_id,
+                    "failed",
+                    f"语法检查：{path.name}",
+                    "Agent",
+                    "文件语法或结构检查失败，变更未应用。",
+                    details={"file": path.relative_to(root).as_posix(), "error": str(exc)},
+                )
+                raise
+            record_action(
+                step_id,
+                "completed",
+                f"语法检查：{path.name}",
+                "Agent",
+                "文件检查通过。",
+                details={"file": path.relative_to(root).as_posix()},
+            )
+        log.write(
+            "syntax_checked",
+            file_count=len(pending_files),
+            status="valid",
+        )
+        return {}
+
+    def apply_changes(state: AgentState) -> dict[str, Any]:
+        pending = state.get("pending_files", {})
+        for filename, content in pending.items():
+            path = Path(filename)
+            step_id = str(uuid.uuid4())
+            relative_file = path.relative_to(root).as_posix()
+            change = (
+                _build_file_change(
+                    relative_file,
+                    original_files.get(filename, ""),
+                    content,
+                )
+                if on_file_change is not None
+                else None
+            )
+            record_action(
+                step_id,
+                "running",
+                f"写入文件：{relative_file}",
+                "Agent",
+                "原子写入已通过语法检查的变更。",
+                details={"file": relative_file},
+            )
+            try:
+                _atomic_write(path, content)
+            except Exception as exc:
+                record_action(
+                    step_id,
+                    "failed",
+                    f"写入文件：{relative_file}",
+                    "Agent",
+                    "原子写入失败。",
+                    details={"file": relative_file, "error": str(exc)},
+                )
+                raise
+            if change and change["hunks"]:
+                on_file_change(change)
+            record_action(
+                step_id,
+                "completed",
+                f"写入文件：{relative_file}",
+                "Agent",
+                "文件写入完成。",
+                details={"file": relative_file},
+            )
+        changed_files = sorted(
+            Path(filename).relative_to(root).as_posix() for filename in pending
+        )
+        log.write("run_succeeded", changed_files=changed_files)
+        record_action(
+            str(uuid.uuid4()),
+            "completed",
+            "任务完成",
+            "Agent",
+            "计划中的所有修改均已验证并应用。",
+            details={"changed_files": changed_files},
+        )
+        return {
+            "changed_files": changed_files,
+            "history": [f"completed: {', '.join(changed_files)}"],
+        }
+
+    def route_after_implementation(state: AgentState) -> str:
+        if state["current_task"] < len(state["plan"]):
+            return "implement_next"
+        return "validate_changes"
+
+    builder = StateGraph(AgentState)
+    builder.add_node("index_repository", index_repository)
+    builder.add_node("create_plan", create_plan)
+    builder.add_node("implement_next", implement_next)
+    builder.add_node("validate_changes", validate_changes)
+    builder.add_node("apply_changes", apply_changes)
+    builder.add_edge(START, "index_repository")
+    builder.add_edge("index_repository", "create_plan")
+    builder.add_edge("create_plan", "implement_next")
+    builder.add_conditional_edges(
+        "implement_next",
+        route_after_implementation,
+        {
+            "implement_next": "implement_next",
+            "validate_changes": "validate_changes",
+        },
+    )
+    builder.add_edge("validate_changes", "apply_changes")
+    builder.add_edge("apply_changes", END)
+    return builder.compile(checkpointer=checkpointer)
+
+
+def run_agent(
+    root: Path,
+    task_text: str,
+    log: EventLog,
+    thread_id: str,
+    planner_model_name: str | None = None,
+    coder_model_name: str | None = None,
+    planner_provider: str = "ollama",
+    on_file_change: Callable[[dict[str, Any]], None] | None = None,
+) -> list[str]:
+    planner_model_name = (
+        _model_name_from_env("OLLAMA_PLANNER_MODEL", DEFAULT_PLANNER_MODEL)
+        if planner_model_name is None
+        else _normalize_model_name(planner_model_name)
+    )
+    coder_model_name = (
+        _model_name_from_env("OLLAMA_CODER_MODEL", DEFAULT_CODER_MODEL)
+        if coder_model_name is None
+        else _normalize_model_name(coder_model_name)
+    )
+    if not planner_model_name or not coder_model_name:
+        raise ValueError("Planner and coder model names cannot be empty")
+    if planner_provider not in {"ollama", "deepseek"}:
+        raise ValueError(f"Unsupported planner model provider: {planner_provider}")
+
+    root = root.resolve()
+    log.write(
+        "run_started",
+        repository=str(root),
+        thread_id=thread_id,
+        planner_provider=planner_provider,
+        planner_model=planner_model_name,
+        coder_model=coder_model_name,
+        request=task_text,
+    )
+    initialization_step_id = str(uuid.uuid4())
+    log.write(
+        "action_step",
+        step_id=initialization_step_id,
+        status="running",
+        title="初始化模型与会话",
+        actor="Agent",
+        action="按配置创建 Planner 和本地 Coder 客户端，并准备会话检查点。",
+        model=None,
+        details={
+            "planner": f"{planner_provider}:{planner_model_name}",
+            "coder": f"ollama:{coder_model_name}",
+        },
+    )
+    try:
+        try:
+            planner_model = create_model(
+                planner_model_name, provider=planner_provider
+            )
+            coder_model = create_model(coder_model_name, provider="ollama")
+            checkpoint_path = root / ".agent_logs" / "agent_sessions.sqlite3"
+            checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:
+            log.write(
+                "action_step",
+                step_id=initialization_step_id,
+                status="failed",
+                title="初始化模型与会话",
+                actor="Agent",
+                action="模型客户端或会话检查点初始化失败。",
+                model=None,
+                details={"error": str(exc)},
+            )
+            raise
+        log.write(
+            "action_step",
+            step_id=initialization_step_id,
+            status="completed",
+            title="初始化模型与会话",
+            actor="Agent",
+            action="Planner、Coder 和会话检查点已就绪。",
+            model=None,
+            details={
+                "planner": f"{planner_provider}:{planner_model_name}",
+                "coder": f"ollama:{coder_model_name}",
+            },
+        )
+        with SqliteSaver.from_conn_string(str(checkpoint_path)) as checkpointer:
+            graph = build_graph(
+                root,
+                planner_model,
+                coder_model,
+                log,
+                checkpointer,
+                planner_provider=planner_provider,
+                planner_model_name=planner_model_name,
+                coder_model_name=coder_model_name,
+                on_file_change=on_file_change,
+            )
+            result = graph.invoke(
+                {
+                    "repo_root": str(root),
+                    "task_text": task_text,
+                    "history": [f"request: {task_text}"],
+                },
+                {"configurable": {"thread_id": thread_id}},
+            )
+        return result["changed_files"]
+    except Exception as exc:
+        log.write("run_failed", error_type=type(exc).__name__, error=str(exc))
+        raise
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Plan and implement a small Python change with local Ollama models"
+    )
+    parser.add_argument("--repo", type=Path, required=True, help="Target repository")
+    parser.add_argument("--task", required=True, help="Requested change")
+    parser.add_argument(
+        "--thread-id",
+        help="Persistent LangGraph session id (a new id is generated if omitted)",
+    )
+    parser.add_argument(
+        "--log",
+        type=Path,
+        help="JSONL event log (default: <repo>/.agent_logs/agent.jsonl)",
+    )
+    args = parser.parse_args()
+
+    root = args.repo.resolve()
+    if not root.is_dir():
+        parser.error(f"Repository directory does not exist: {root}")
+    thread_id = args.thread_id or str(uuid.uuid4())
+    log_path = args.log or root / ".agent_logs" / "agent.jsonl"
+
+    with EventLog(log_path) as log:
+        try:
+            changed = run_agent(root, args.task, log, thread_id)
+        except Exception as exc:
+            parser.exit(1, f"Agent failed: {exc}\n")
+    print(f"Session: {thread_id}")
+    print("Updated files:")
+    for filename in changed:
+        print(f"  {filename}")
+    print(f"Event log: {log_path}")
+    return 0

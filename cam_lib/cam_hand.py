@@ -52,9 +52,16 @@ INPUT YOUR SCRIPT HERE
 """
 
 import sys
+import zipfile
+from pathlib import Path
 from action_lib.action import add_pending_trigger
 
 from cvzone.HandTrackingModule import HandDetector
+
+model_path = Path(__file__).resolve().parents[1] / HandDetector.MODEL_NAME
+HandDetector.MODEL_NAME = str(model_path)
+if model_path.exists() and not zipfile.is_zipfile(model_path):
+    model_path.unlink()
 
 detector = HandDetector(
     staticMode=False, maxHands=2, modelComplexity=1, detectionCon=0.5, minTrackCon=0.5

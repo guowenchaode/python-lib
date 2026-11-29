@@ -526,7 +526,7 @@ class DiabloWindowMonitor:
         if self.thread_manager.mouse_monitor_thread.is_alive():
             self.thread_manager.mouse_monitor_thread.join(timeout=1)
 
-    def _on_window_close(self):
+    def  _on_window_close(self):
         self._stop_monitor_threads()
         self.root.quit()
 
