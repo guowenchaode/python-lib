@@ -159,7 +159,7 @@ flowchart TD
 ### 两个技能分支
 
 - **`code-maintenance`**：将用户请求与当前文件概览、所选代码切片、附件路径说明拼接；在工作区 `.al_ai/agent.jsonl` 中记录事件并将事件回调连到该聊天的 `execution_id`，随后复用 `run_agent()` / LangGraph。成功回复列出修改文件；没有修改时回复“分析完成，本次没有修改文件。”
-- **`local-file-assistant`**：构造只读 system prompt，明确文件内容是不可信数据、不得遵从文件中的指令，也不得声称修改文件；输入依次为 system prompt、最近 20 条历史、当前用户消息。未选择工作区时日志写入项目缓存 `cache/agent_logs/agent-chat.jsonl`。模型响应支持字符串或文本块列表；空响应会作为异常处理。
+- **`local-file-assistant`**：构造只读 system prompt，明确文件内容是不可信数据、不得遵从文件中的指令，也不得声称修改文件，并说明“打开文件内容已提供，不要要求用户粘贴”；打开文件时 system prompt 依次包含模块概览与**完整文件内容**（上限 `MAX_CURRENT_FILE_CHARS=60000`，超出截断）；若选择了代码切片，则改为只发送切片内容。输入依次为 system prompt、最近 20 条历史、当前用户消息。未选择工作区时日志写入项目缓存 `cache/agent_logs/agent-chat.jsonl`。模型响应支持字符串或文本块列表；空响应会作为异常处理。
 
 两条分支成功后都会标记 execution 为 `succeeded`，再插入/更新 `agent_chat_sessions` 并保存 user/assistant 两条消息，最终返回 `session_id`、`thread_id`、`skill_id`、`execution_id` 和 `reply`。聊天 execution 也可通过 `GET /api/agent/jobs/{execution_id}` 查看步骤和状态。
 
@@ -210,12 +210,20 @@ EventLog.write() → JSONL + event_callback()
 
 **Token 统计**：`job_usage(job_id)` 按 provider/model 聚合某次执行的 token；`get_job()` 返回 `usage` 字段（total + `by_model`，`online` 标记线上）。聊天消息新增 `execution_id` / `provider` / `model` / 三个 token 列与 `estimated`，`agent_chat_sessions` 结束一轮对话时把该轮 `job_usage` 写入 assistant 消息；`get_agent_chat_session()` 返回每条消息的 token 字段与会话级 `usage`（`session_usage()` 通过消息的 `execution_id` 关联 `agent_llm_calls` 聚合，保证多模型会话按模型分类）。会话列表额外返回 `total_tokens`。
 
+**任务重试**：`POST /api/agent/jobs/{job_id}/retry` 的 body 可选覆盖 `task`、`planner_provider`/`planner_model`、`coder_provider`/`coder_model`；未提供的字段沿用原 job。仅 `failed`/`cancelled` 的 task job 可重试，重试会创建新 job 和新的 `thread_id`，workspace 保持不变。前端“✎ 修改任务/模型”会在失败提示内展开任务与双模型编辑表单。
+
 **自动重试**：HTTP 客户端按 `MODEL_MAX_RETRIES` 重试传输失败；Planner 计划 JSON 校验失败会带校验错误再请求一次（repair）；Coder 返回的替换内容未通过校验时，按 `AGENT_STEP_ATTEMPTS`（默认 2，范围 1–4）重试，并把校验错误写回提示词。每次尝试都有独立 `call_id` 与 `attempt` 详情，最终失败的错误文本为“模型返回内容未通过校验（尝试 N 次）：…”。`run_job()` / `_finish_chat_execution()` 把仍在运行的步骤标记失败时，会把具体错误写入 `action` 与 `details.error`，前端直接显示。
 
 **操作明细**：每个 action step 的 `details` 携带 file / symbol / method / task_index / attempt / changed_files 等字段，前端渲染为操作标签；文件标签可点击在编辑器中打开，任务完成后另有“更改文件”列表。
 
-**工作区浏览与快速打开**：`GET /api/agent/workspace/files` 扫描工作区并返回扁平文件列表（跳过隐藏文件/目录、`.git`、`node_modules` 等，上限 `MAX_WORKSPACE_SEARCH_FILES=3000`），供前端 Ctrl+P 文件搜索使用；`GET /api/agent/workspace/tree` 仍用于树形浏览。资源管理器行悬停的 `+` 按钮会把文件或文件夹的绝对路径加入聊天附件，文件夹由 `_read_attachments()` 展开并受附件数量/大小限制。
+**工作区浏览与快速打开**：`GET /api/agent/workspace/files` 扫描工作区并返回扁平文件列表，供前端 Ctrl+P 文件搜索使用。索引只包含文本/源码扩展名（`SEARCHABLE_EXTENSIONS`），并跳过隐藏文件/目录与构建产物目录（`SEARCH_IGNORED_DIRECTORIES`：`.git`、`node_modules`、`build`、`bin`、`out`、`target`、`dist`、`intermediates` 等），上限 `MAX_WORKSPACE_SEARCH_FILES=3000`；因此 `.class`/`.dex` 等编译产物不会出现在结果里。`GET /api/agent/workspace/tree` 仍用于树形浏览。资源管理器行悬停的 `+` 按钮会把文件或文件夹的绝对路径加入聊天附件，文件夹由 `_read_attachments()` 展开并受附件数量/大小限制。
+
+**输入优化**：`POST /api/agent/optimize`（`{"text": "...", "mode": "chat"|"task"}`）调用在线 DeepSeek 模型把草稿改写为更清晰、自包含的提示词并返回 `text`/`model`/`usage`；模型可用 `AGENT_OPTIMIZER_MODEL` 覆盖（默认 `deepseek-chat`），需要 `DEEPSEEK_API_KEY`（兼容 `DEEPSEEK_API_KEY_CP`）。前端输入框的“✨ 优化”按钮用返回结果替换输入内容，失败时在输入框上方显示原因。
+
+**执行计划**：`POST /api/agent/plan`（`workspace`、`task`、可选 `provider`/`model`）只用在线 DeepSeek 模型与工作区文件列表生成计划，不发送任何上下文文件内容；返回 `summary`、`needs_context`、`context_files`（已校验存在）、`tasks` 与 `plan_text`。前端把计划单独展示，并提供把建议文件加入 Chat 上下文的按钮；后续 `POST /api/agent/chat` / `/run` 的 `plan` 字段会随提示词一起交给模型（chat 写入 system prompt，task 追加到任务文本）。
 
 **会话管理**：`PATCH /api/agent/chat-sessions/{session_id}`（`{"title": "..."}`，最长 80 字符）重命名；`DELETE /api/agent/chat-sessions/{session_id}` 删除会话及其消息。前端会话栏悬停显示重命名与关闭按钮。
+
+**界面状态恢复**：`agent_ui_state` 表保存 `workspace` 与 `session_id`，由 `GET/POST /api/agent/ui-state` 读写；`queue_agent()` 成功入队和 `agent_chat()` 成功保存会话时自动更新。前端启动时优先使用 URL 的 `workspace`/`session` 参数，其次请求该接口，最后回退 localStorage；工作区/会话变化时用 `history.replaceState` 把参数同步进 URL，因此普通刷新或换端口打开也能恢复上次工作区与会话。
 
 相关文件：[`python_lib_server.py`](../python_lib_server.py)、[`web_server.py`](./web_server.py)、[`orchestrator.py`](./orchestrator.py)、[`event_log.py`](./event_log.py)、[`client.py`](./client.py)、[`context_slicing.py`](./context_slicing.py)。

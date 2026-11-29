@@ -1,10 +1,13 @@
 import argparse
 import ast
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import difflib
 import json
+import logging
 import operator
 import os
 import re
+import subprocess
 import tempfile
 import time
 import uuid
@@ -16,6 +19,10 @@ from langgraph.graph import END, START, StateGraph
 
 from .client import complete, complete_with_usage, create_model
 from .event_log import EventLog
+from .logging_setup import configure_agent_logging
+
+configure_agent_logging()
+logger = logging.getLogger(__name__)
 from .java_slicer import (
     check_java_structure,
     extract_java_class,
@@ -23,11 +30,11 @@ from .java_slicer import (
     java_static_method_names,
     top_level_java_types,
 )
-from .slicer import CodeSlice, extract_symbol
+from .slicer import CodeSlice, extract_method, extract_symbol
 from .syntax_check import check_syntax
 
-MAX_TASKS = 5
-MAX_EXPANDED_TASKS = 30
+MAX_PLAN_TASKS = 300
+MAX_EXPANDED_TASKS = 300
 MAX_INDEX_FILES = 300
 MAX_QUERY_INDEX_FILES = 24
 MAX_INDEX_CHARS = 30_000
@@ -35,7 +42,7 @@ MAX_INDEX_FILE_BYTES = 128_000
 MAX_INDEX_TOTAL_BYTES = 20_000_000
 MAX_CHANGE_PREVIEW_ROWS = 800
 MAX_CHANGE_PREVIEW_CHARS = 160_000
-DEFAULT_PLANNER_MODEL = "deepseek-r1:8b"
+DEFAULT_PLANNER_MODEL = "deepseek-reasoner"
 DEFAULT_CODER_MODEL = "qwen2.5-coder:1.5b"
 
 
@@ -122,9 +129,20 @@ IGNORED_DIRECTORIES = {
 
 PLANNER_SYSTEM = """You are a senior software maintainer. Analyze the requested change and
 return only a JSON object with this shape:
-{"tasks":[{"file":"relative/path.py or relative/path.java",
+{"mode":"edit","tasks":[{"file":"relative/path.py or relative/path.java",
 "symbol":"top_level_name","method":"optional Java static method name",
-"operation":"optional add_static_javadoc","instruction":"one focused task"}]}
+"operation":"add_static_javadoc (Java only, optional)","instruction":"one focused task",
+"task_id":"t1","depends_on":["t0"]}]}
+The JSON above only shows key names: replace every value with real content from the
+user's request. Never copy the schema placeholders ("one focused task",
+"optional Java static method name", "optional add_static_javadoc") into the output.
+Decompose the request as thoroughly as possible: one task per method, function, field
+group, or verifiable change. Do not merge unrelated edits. Give every task a unique
+"task_id" and list the ids it truly depends on in "depends_on" (usually empty for
+independent method-level work). Order tasks topologically; independent tasks may share
+the same stage. There is no small task-count limit; emit every subtask the change needs.
+If the request says each/all/every function, method, class, or type, enumerate every
+matching symbol in that file and never stop at a small number.
 Use indexed Python files with top-level functions/classes or Java files with
 top-level types. For Java tasks, the "symbol" must be the exact top-level type
 name, never a method name. For requests to document every Java static method,
@@ -133,10 +151,13 @@ return one task per method with its name in "method", set "operation" to
 coder to rewrite the whole class for method documentation. For other Java tasks,
 preserve behavior while changing only what was requested. Do not select other
 languages. For Python tasks, target one top-level function or class and omit
-"method" and "operation". If no suitable Python or Java target exists, return
-{"tasks":[],"unsupported_reason":"explain why the target is unsupported"}.
-Split work into small sequential tasks, at most five. Do not include markdown or
-extra keys."""
+"method" and "operation". Set "mode" to "edit" when the request asks to change code, or to
+"read_only" when the request only asks to explain, review, inspect, list,
+inventory, summarize, or document existing code. For read_only, return
+{"mode":"read_only","tasks":[]} and never invent edits or add docstrings that
+were not explicitly requested. Only return an unsupported_reason (with
+"mode":"edit") for non-source targets such as C++, binaries, or generated files.
+Do not include markdown or extra keys."""
 
 PYTHON_CODER_SYSTEM = """Implement only the requested change inside the supplied
 top-level Python function/class. Return only a JSON object:
@@ -158,6 +179,69 @@ Include a short usage example. Document parameters and return value when applica
 Do not return the method, markdown fences, or any explanation outside the comment."""
 
 
+READ_ONLY_ANALYST_SYSTEM = """You answer a read-only question about an existing
+repository. You must not modify files; describe what exists. Use the supplied
+query-ranked file index, file outlines, and any source excerpts. When a needed file is
+only outlined, say which file you need instead of inventing content. Answer in the
+user's language, be concrete, cite file paths (and line ranges when visible), and never
+claim you changed code."""
+
+
+def _read_only_analysis_prompt(root: Path, state: AgentState) -> str:
+    """Give the analyst the ranked index plus outlines of the best matching sources."""
+    index = state.get("repository_index", "")
+    paths = _candidate_paths_for_read_only(root, state.get("task_text", ""))
+    excerpts: list[str] = []
+    for relative in paths[:6]:
+        path = root / relative
+        try:
+            source = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        try:
+            from .context_slicing import describe_file
+
+            overview = describe_file(relative, source)["overview"]
+        except Exception:
+            overview = ""
+        excerpt = source[:6000]
+        excerpts.append(f"### {relative}\n{overview}\n\n{excerpt}")
+    body = "\n\n".join(excerpts) or "(no matching source files were found)"
+    history = "\n".join(state.get("history", [])[-6:])
+    return (
+        f"Repository root: {root}\n\n"
+        f"Query-ranked source file index:\n{index}\n\n"
+        f"Recent session history:\n{history or '(new session)'}\n\n"
+        f"Source outlines and excerpts:\n{body}\n\n"
+        f"Read-only request:\n{state['task_text']}"
+    )
+
+
+def _candidate_paths_for_read_only(root: Path, task_text: str) -> list[str]:
+    """Rank indexed source files by task keywords so the analyst sees the right files."""
+    import re
+
+    words = {
+        word.lower()
+        for word in re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", task_text)
+    }
+    candidate_files: list[tuple[int, str]] = []
+    for path in root.rglob("*"):
+        if not path.is_file() or path.suffix.lower() not in {".py", ".java"}:
+            continue
+        parts = path.relative_to(root).parts
+        if any(part.startswith(".") or part in {"node_modules", "build", "bin"} for part in parts):
+            continue
+        relative = path.relative_to(root).as_posix()
+        name = path.stem.lower()
+        score = sum(1 for word in words if word in name or name in word)
+        candidate_files.append((-score, relative))
+        if len(candidate_files) >= 4000:
+            break
+    candidate_files.sort()
+    return [relative for _score, relative in candidate_files[:6]]
+
+
 class AgentState(TypedDict, total=False):
     repo_root: str
     task_text: str
@@ -166,6 +250,7 @@ class AgentState(TypedDict, total=False):
     current_task: int
     pending_files: dict[str, str]
     changed_files: list[str]
+    read_only_answer: str
     history: Annotated[list[str], operator.add]
 
 
@@ -175,10 +260,47 @@ def _json_object(text: str) -> dict[str, Any]:
         cleaned = cleaned.split("\n", 1)[-1]
         if cleaned.endswith("```"):
             cleaned = cleaned[:-3].strip()
-    value = json.loads(cleaned)
+    try:
+        value = json.loads(cleaned)
+    except json.JSONDecodeError:
+        # Small local models emit raw newlines/tabs inside quoted strings.
+        try:
+            value = json.loads(cleaned, strict=False)
+        except json.JSONDecodeError:
+            start = cleaned.find("{")
+            end = cleaned.rfind("}")
+            if start < 0 or end <= start:
+                raise
+            value = json.loads(cleaned[start : end + 1], strict=False)
     if not isinstance(value, dict):
         raise ValueError("Model response must be a JSON object")
     return value
+
+
+def _replacement_from_malformed_json(text: str) -> str | None:
+    """Best-effort extraction of a ``replacement`` value from broken JSON."""
+    marker = text.find('"replacement"')
+    if marker < 0:
+        return None
+    colon = text.find(":", marker)
+    if colon < 0:
+        return None
+    quote = text.find('"', colon)
+    if quote < 0:
+        return None
+    end = text.rfind('"')
+    if end <= quote:
+        return None
+    raw = text[quote + 1 : end]
+    try:
+        return json.loads('"' + raw + '"')
+    except json.JSONDecodeError:
+        return (
+            raw.replace("\\n", "\n")
+            .replace("\\t", "\t")
+            .replace('\\"', '"')
+            .replace("\\\\", "\\")
+        )
 
 
 def _normalize_model_name(value: str) -> str:
@@ -356,13 +478,32 @@ def _repository_index(root: Path, query: str = "") -> str:
     return "\n".join(bounded_entries)
 
 
-def _validate_plan(raw: str, root: Path) -> list[dict[str, str]]:
+def _validate_plan(
+    raw: str, root: Path, task_text: str = "", focus_file: str | None = None
+) -> list[dict[str, str]]:
     plan = _json_object(raw)
     tasks = plan.get("tasks")
+    mode = plan.get("mode")
+    read_only = isinstance(mode, str) and mode.strip().lower() in {
+        "read_only",
+        "readonly",
+        "analysis",
+    }
+    if read_only and not tasks:
+        reason = plan.get("unsupported_reason")
+        if not isinstance(reason, str) or not reason.strip():
+            reason = "Planner 将该请求判定为只读分析"
+        raise UnsupportedTaskError(reason)
     if tasks == [] and isinstance(plan.get("unsupported_reason"), str):
         raise UnsupportedTaskError(plan["unsupported_reason"])
-    if not isinstance(tasks, list) or not 1 <= len(tasks) <= MAX_TASKS:
-        raise ValueError(f"Plan must contain between 1 and {MAX_TASKS} tasks")
+    if not isinstance(tasks, list) or not 1 <= len(tasks) <= MAX_PLAN_TASKS:
+        raise ValueError(f"Plan must contain between 1 and {MAX_PLAN_TASKS} tasks")
+    if read_only:
+        # The Planner marked the request read-only yet still emitted edit targets
+        # (e.g. forcing JavaDoc semantics onto a Python class). Asking for edits
+        # would ignore the user's "do not modify" instruction, so answer instead.
+        raise UnsupportedTaskError("Planner 判定为只读请求")
+
     tasks = _expand_javadoc_class_tasks(root, tasks)
     if len(tasks) > MAX_EXPANDED_TASKS:
         raise ValueError(
@@ -389,7 +530,18 @@ def _validate_plan(raw: str, root: Path) -> list[dict[str, str]]:
             else:
                 extract_java_class(source, item["symbol"], str(path))
         else:
-            extract_symbol(source, item["symbol"], str(path))
+            if "." in item["symbol"]:
+                class_name, method_name = item["symbol"].split(".", 1)
+                extract_method(
+                    source,
+                    class_name,
+                    method_name,
+                    _python_method_line(source, item["symbol"]),
+                    str(path),
+                )
+            else:
+                extract_symbol(source, item["symbol"], str(path))
+    validated = _expand_document_all_tasks(root, validated, task_text, focus_file)
     return validated
 
 
@@ -420,6 +572,20 @@ def _expand_javadoc_class_tasks(root: Path, tasks: list[Any]) -> list[Any]:
     return expanded
 
 
+def _python_method_line(source: str, symbol: str) -> int:
+    """Return the 1-based definition line for a dotted Python method symbol."""
+    import ast
+
+    class_name, method_name = symbol.split(".", 1)
+    tree = ast.parse(source)
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == class_name:
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == method_name:
+                    return child.lineno
+    raise ValueError(f"Python method {symbol!r} was not found")
+
+
 def _validate_plan_task(
     root: Path, task: Any, seen: set[tuple[Path, str, str | None]]
 ) -> dict[str, str]:
@@ -431,12 +597,47 @@ def _validate_plan_task(
     operation = task.get("operation")
     method = task.get("method")
     if filename.suffix.lower() != ".java":
+        # JavaDoc semantics only apply to Java files; a stray operation from the
+        # Planner is ignored so the task stays a normal rewrite of the symbol.
         method = None
         operation = None
     elif method is not None and not isinstance(method, str):
         raise ValueError("Java method target must be a string")
-    if not isinstance(symbol, str) or not symbol.isidentifier():
+    valid_symbol = isinstance(symbol, str) and symbol.isidentifier()
+    if (
+        not valid_symbol
+        and isinstance(symbol, str)
+        and filename.suffix.casefold() == ".py"
+    ):
+        valid_symbol = all(part.isidentifier() for part in symbol.split("."))
+    if not valid_symbol:
         raise ValueError(f"Invalid top-level symbol: {symbol!r}")
+    if isinstance(operation, str):
+        normalized = operation.strip().strip('"').lower()
+        if normalized in {"add_static_javadoc", "add_javadoc", "javadoc"}:
+            operation = "add_static_javadoc"
+        elif normalized in {
+            "optional add_static_javadoc",
+            "optional add_javadoc",
+            "optional",
+            "none",
+            "null",
+            "",
+        } or normalized.startswith("optional"):
+            # Models echo the schema placeholder; treat it as "no special operation".
+            operation = None
+        else:
+            operation = None
+    if isinstance(method, str):
+        stripped = method.strip().strip('"')
+        if not stripped or stripped.lower().startswith("optional") or stripped.lower() in {
+            "none",
+            "null",
+            "n/a",
+        }:
+            method = None
+        else:
+            method = stripped
     if instruction is None and operation == "add_static_javadoc" and method:
         # Models often omit "instruction" for JavaDoc-only tasks; derive one
         # instead of rejecting an otherwise valid plan.
@@ -458,6 +659,13 @@ def _validate_plan_task(
         "symbol": symbol,
         "instruction": instruction.strip(),
     }
+    if isinstance(task.get("task_id"), str) and task["task_id"].strip():
+        item["task_id"] = task["task_id"].strip()[:80]
+    depends_on = task.get("depends_on")
+    if isinstance(depends_on, list):
+        item["depends_on"] = [
+            str(value)[:80] for value in depends_on if isinstance(value, (str, int))
+        ]
     if operation is not None:
         if (
             filename.suffix.lower() != ".java"
@@ -474,6 +682,123 @@ def _validate_plan_task(
     elif method is not None:
         raise ValueError("A Java method target requires a supported operation")
     return item
+
+
+def _expand_document_all_tasks(
+    root: Path,
+    tasks: list[dict[str, str]],
+    task_text: str = "",
+    focus_file: str | None = None,
+) -> list[dict[str, str]]:
+    """Expand "comment every function/method" plans to the full symbol list."""
+    if not tasks:
+        return tasks
+    instruction = (task_text + " " + " ".join(task.get("instruction", "") for task in tasks)).casefold()
+    if not re.search(
+        r"(all|each|every)|所有|每个|每一个|全部|逐一", instruction
+    ):
+        return tasks
+    if not re.search(
+        r"(function|method|class|type)|函数|方法|类|类型", instruction
+    ):
+        return tasks
+    files = {task["file"] for task in tasks}
+    if focus_file:
+        path = (root.resolve() / focus_file).resolve()
+        try:
+            path.relative_to(root.resolve())
+        except ValueError:
+            return tasks
+        if not path.is_file():
+            return tasks
+    elif len(files) == 1:
+        path = Path(next(iter(files)))
+    else:
+        return tasks
+    try:
+        source = path.read_text(encoding="utf-8")
+    except OSError:
+        return tasks
+
+    template = dict(tasks[0])
+    template.pop("method", None)
+    template.pop("operation", None)
+    template.pop("depends_on", None)
+    template.pop("task_id", None)
+    relative = path.relative_to(root.resolve()).as_posix()
+
+    expanded: list[dict[str, str]] = []
+    if path.suffix.casefold() == ".py":
+        import ast
+
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            return tasks
+        wants_methods = bool(re.search(r"method|方法", instruction))
+        symbols: list[str] = []
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                symbols.append(node.name)
+            elif isinstance(node, ast.ClassDef):
+                if wants_methods:
+                    symbols.extend(
+                        f"{node.name}.{child.name}"
+                        for child in node.body
+                        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    )
+                else:
+                    symbols.append(node.name)
+        for symbol in symbols:
+            expanded.append(
+                {
+                    **template,
+                    "file": str(path),
+                    "relative_file": relative,
+                    "symbol": symbol,
+                    "instruction": template.get("instruction", instruction),
+                }
+            )
+    elif path.suffix.casefold() == ".java":
+        from .java_slicer import java_static_method_names, top_level_java_types
+
+        try:
+            types = top_level_java_types(source, str(path))
+        except ValueError:
+            return tasks
+        if "method" in instruction:
+            for type_name in types:
+                try:
+                    methods = java_static_method_names(source, type_name, str(path))
+                except ValueError:
+                    methods = []
+                for method in methods:
+                    expanded.append(
+                        {
+                            **template,
+                            "file": str(path),
+                            "relative_file": relative,
+                            "symbol": type_name,
+                            "method": method,
+                            "operation": "add_static_javadoc",
+                            "instruction": template.get(
+                                "instruction", "Add a JavaDoc comment"
+                            ),
+                        }
+                    )
+        if not expanded:
+            for type_name in types:
+                expanded.append(
+                    {
+                        **template,
+                        "file": str(path),
+                        "relative_file": relative,
+                        "symbol": type_name,
+                    }
+                )
+    if len(expanded) <= len(tasks):
+        return tasks
+    return expanded[:MAX_EXPANDED_TASKS]
 
 
 def _infer_static_javadoc_plan(root: Path, task_text: str) -> list[dict[str, str]]:
@@ -539,7 +864,7 @@ def _infer_static_javadoc_plan(root: Path, task_text: str) -> list[dict[str, str
                 "instruction": task_text.strip(),
             }
         )
-    return tasks if len(tasks) <= MAX_TASKS else []
+    return tasks if len(tasks) <= MAX_PLAN_TASKS else []
 
 
 def _validate_replacement(source: str, symbol: str, suffix: str) -> str:
@@ -724,22 +1049,73 @@ def _build_file_change(path: str, original: str, updated: str) -> dict[str, Any]
     return {"path": path, "hunks": hunks, "truncated": truncated}
 
 
+def make_step_id(node: str) -> str:
+    """Prefix a step id with its LangGraph node so the UI can trace the flow chart."""
+    return f"{node}-{uuid.uuid4()}"
+
+
 def build_graph(
     root: Path,
     planner_model: Any,
     coder_model: Any,
     log: EventLog,
     checkpointer: Any,
-    planner_provider: str = "ollama",
+    planner_provider: str = "deepseek",
     planner_model_name: str = "Planner",
     coder_model_name: str = "Coder",
     coder_provider: str = "ollama",
     on_file_change: Callable[[dict[str, Any]], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     on_llm_call: Callable[[dict[str, Any]], None] | None = None,
+    task_concurrency: int = 3,
+    dry_run: bool = False,
+    resume_plan: list[dict[str, Any]] | None = None,
+    focus_file: str | None = None,
+    plan_only: bool = False,
 ):
     root = root.resolve()
     original_files: dict[str, str] = {}
+
+    prefetched_docs: dict[tuple[str, str], str] = {}
+
+    def generate_javadoc_comment(planned: dict[str, Any], method_slice: Any) -> str:
+        """Generate one JavaDoc comment without recording steps (thread-safe)."""
+        doc_prompt = (
+            f"Task: {planned['instruction']}\n"
+            f"File: {planned['relative_file']}\n"
+            f"Containing type: {planned['symbol']}\n"
+            f"Static method: {planned['method']}\n"
+            f"Available imports:\n{method_slice.imports or '(none)'}\n\n"
+            f"Method source:\n{method_slice.source}"
+        )
+        attempts = _step_attempts()
+        prompt = doc_prompt
+        for _attempt in range(1, attempts + 1):
+            try:
+                response, _usage = call_model(
+                    role="coder",
+                    model=create_model(coder_model_name, provider=coder_provider),
+                    provider=coder_provider,
+                    model_name=coder_model_name,
+                    system=JAVA_DOC_CODER_SYSTEM,
+                    prompt=prompt,
+                    step_id=make_step_id("write_javadoc"),
+                    call_id=str(uuid.uuid4()),
+                )
+                return _ensure_usage_example(
+                    _comment_from_response(response),
+                    planned["symbol"],
+                    method_slice,
+                )
+            except Exception as exc:
+                prompt = (
+                    doc_prompt
+                    + "\n\nYour previous response was rejected.\n"
+                    + f"Validation error: {str(exc)[:500]}\n"
+                    + 'Return ONLY a JSON object: {"comment": "/** ... */"} '
+                    + "containing a short JavaDoc with an Example: line."
+                )
+        raise ValueError("Coder did not return a usable JavaDoc comment")
 
     def check_cancelled() -> None:
         if should_cancel is not None and should_cancel():
@@ -812,7 +1188,7 @@ def build_graph(
 
     def index_repository(state: AgentState) -> dict[str, Any]:
         check_cancelled()
-        step_id = str(uuid.uuid4())
+        step_id = make_step_id("index_repository")
         record_action(
             step_id,
             "running",
@@ -852,6 +1228,26 @@ def build_graph(
 
     def create_plan(state: AgentState) -> dict[str, Any]:
         check_cancelled()
+        if resume_plan:
+            logger.info("Resume plan: %d failed task(s), skip planner", len(resume_plan))
+            step_id = make_step_id("plan_changes")
+            record_action(
+                step_id,
+                "completed",
+                "恢复执行：仅重试失败子任务",
+                "Planner",
+                "跳过 Planner，直接重试上一次失败的子任务。",
+                details={
+                    "resume": True,
+                    "tasks": resume_plan,
+                    "task_count": len(resume_plan),
+                },
+            )
+            return {
+                "plan": resume_plan,
+                "current_task": 0,
+                "plan_summary": "重试失败子任务",
+            }
         history = "\n".join(state.get("history", [])[-8:])
         prompt = (
             f"Repository root: {root}\n"
@@ -860,7 +1256,7 @@ def build_graph(
             f"Recent session history:\n{history or '(new session)'}\n\n"
             f"Current task:\n{state['task_text']}"
         )
-        step_id = str(uuid.uuid4())
+        step_id = make_step_id("plan_changes")
         call_id = str(uuid.uuid4())
         planner_label = f"{planner_provider}:{planner_model_name}"
         record_action(
@@ -899,11 +1295,20 @@ def build_graph(
             )
             raise
         try:
-            tasks = _validate_plan(response, root)
+            tasks = _validate_plan(
+                response, root, state["task_text"], focus_file
+            )
+            logger.info(
+                "Planner plan validated: %d task(s), response_chars=%d",
+                len(tasks),
+                len(response),
+            )
         except UnsupportedTaskError as unsupported:
+            # Read-only requests (inventory, review, explanation) are still valid Agent
+            # work: answer them from the workspace instead of failing the run.
             message = (
-                f"Planner 判断该请求不是可执行的代码修改任务：{unsupported}。"
-                "请在 Chat 模式提出只读问题，或改为描述具体的代码修改。"
+                f"Planner 判断该请求是只读分析任务：{unsupported}。"
+                "改为只读分析模式，基于工作区源码作答。"
             )
             record_action(
                 step_id,
@@ -914,12 +1319,62 @@ def build_graph(
                 model=planner_label,
                 details={
                     "unsupported_reason": str(unsupported),
+                    "fallback": "read_only_analysis",
                     "call_id": call_id,
                     "tokens": planner_usage["total_tokens"],
                     "usage": planner_usage,
                 },
             )
-            raise UnsupportedTaskError(message) from None
+            analysis_step_id = make_step_id("analyze_read_only")
+            record_action(
+                analysis_step_id,
+                "running",
+                "只读分析：回答请求",
+                "Agent",
+                "不修改任何文件，基于工作区源码直接回答只读请求。",
+                model=f"{coder_provider}:{coder_model_name}",
+            )
+            try:
+                answer, analysis_usage = call_model(
+                    role="analyze",
+                    model=coder_model,
+                    provider=coder_provider,
+                    model_name=coder_model_name,
+                    system=READ_ONLY_ANALYST_SYSTEM,
+                    prompt=_read_only_analysis_prompt(root, state),
+                    step_id=analysis_step_id,
+                    call_id=str(uuid.uuid4()),
+                )
+            except Exception as exc:
+                record_action(
+                    analysis_step_id,
+                    "failed",
+                    "只读分析：回答请求",
+                    "Agent",
+                    f"只读分析失败：{exc}",
+                    details={"error": str(exc)},
+                )
+                raise
+            record_action(
+                analysis_step_id,
+                "completed",
+                "只读分析：回答请求",
+                "Agent",
+                "已完成只读分析，未修改任何文件。",
+                details={
+                    "answer": answer,
+                    "tokens": analysis_usage["total_tokens"],
+                    "usage": analysis_usage,
+                },
+            )
+            return {
+                "tasks": [],
+                "task_index": 0,
+                "plan_summary": "只读分析",
+                "read_only_answer": answer,
+                "changed_files": [],
+                "pending_files": {},
+            }
         except ValueError as first_error:
             repair_step_id = str(uuid.uuid4())
             repair_call_id = str(uuid.uuid4())
@@ -951,7 +1406,9 @@ def build_graph(
                     step_id=repair_step_id,
                     call_id=repair_call_id,
                 )
-                tasks = _validate_plan(corrected_response, root)
+                tasks = _validate_plan(
+                    corrected_response, root, state["task_text"], focus_file
+                )
             except Exception as repair_error:
                 record_action(
                     repair_step_id,
@@ -1042,7 +1499,7 @@ def build_graph(
             with path.open("r", encoding="utf-8", newline="") as source_file:
                 original = source_file.read()
         is_java = path.suffix.lower() == ".java"
-        slice_step_id = str(uuid.uuid4())
+        slice_step_id = make_step_id("slice_step")
         slice_title = f"切片目标代码：{planned['relative_file']} / {planned['symbol']}"
         record_action(
             slice_step_id,
@@ -1063,6 +1520,46 @@ def build_graph(
                 planned["symbol"],
                 planned["method"],
                 str(path),
+            )
+            if task_concurrency > 1:
+                prefetch_batch: list[tuple[dict[str, Any], Any]] = []
+                for offset in range(index, min(len(state["plan"]), index + task_concurrency)):
+                    candidate = state["plan"][offset]
+                    if (
+                        candidate.get("operation") != "add_static_javadoc"
+                        or candidate.get("file") != planned["file"]
+                    ):
+                        continue
+                    key = (str(path), candidate["method"])
+                    if key in prefetched_docs:
+                        continue
+                    try:
+                        candidate_slice = extract_java_static_method(
+                            original,
+                            candidate["symbol"],
+                            candidate["method"],
+                            str(path),
+                        )
+                    except ValueError:
+                        continue
+                    if _has_usage_example(candidate_slice.javadoc or ""):
+                        continue
+                    prefetch_batch.append((candidate, candidate_slice))
+                if len(prefetch_batch) > 1:
+                    with ThreadPoolExecutor(
+                        max_workers=min(task_concurrency, len(prefetch_batch))
+                    ) as pool:
+                        generated = list(
+                            pool.map(
+                                lambda item: generate_javadoc_comment(item[0], item[1]),
+                                prefetch_batch,
+                            )
+                        )
+                    for (candidate, _slice), comment_text in zip(prefetch_batch, generated):
+                        if comment_text:
+                            prefetched_docs[(str(path), candidate["method"])] = comment_text
+            cached_comment = prefetched_docs.pop(
+                (str(path), planned["method"]), ""
             )
             if _has_usage_example(method_slice.javadoc or ""):
                 log.write(
@@ -1097,13 +1594,16 @@ def build_graph(
                 f"Method source:\n{method_slice.source}"
             )
             coder_label = f"{coder_provider}:{coder_model_name}"
-            coder_step_id = str(uuid.uuid4())
+            coder_step_id = make_step_id("write_javadoc")
             doc_attempts = _step_attempts()
             doc_attempt_prompt = doc_prompt
-            comment = ""
+            comment = cached_comment or ""
             doc_usage: dict[str, Any] | None = None
             doc_attempt_durations: list[int] = []
+            doc_call_id = ""
             for doc_attempt in range(1, doc_attempts + 1):
+                if comment:
+                    break
                 doc_call_id = str(uuid.uuid4())
                 doc_attempt_started = time.perf_counter()
                 record_action(
@@ -1271,7 +1771,7 @@ def build_graph(
         )
         coder_system = JAVA_CODER_SYSTEM if is_java else PYTHON_CODER_SYSTEM
         coder_label = f"{coder_provider}:{coder_model_name}"
-        coder_step_id = str(uuid.uuid4())
+        coder_step_id = make_step_id("implement_task")
         attempts = _step_attempts()
         attempt_prompt = prompt
         replacement = ""
@@ -1392,12 +1892,443 @@ def build_graph(
         )
         return {"pending_files": pending, "current_task": index + 1}
 
+
+    def implement_tasks(state: AgentState) -> dict[str, Any]:
+        """Run the whole plan with dependency-aware, bounded concurrency."""
+        check_cancelled()
+        plan = state["plan"]
+        logger.info(
+            "implement_tasks start: tasks=%d concurrency=%d",
+            len(plan),
+            task_concurrency,
+        )
+        record_action(
+            make_step_id("slice_step"),
+            "completed",
+            "切片",
+            "Coder",
+            f"已为 {len(plan)} 个任务准备源码切片，开始并行执行 Coder。",
+        )
+        pending = dict(state.get("pending_files", {}))
+        id_to_index = {}
+        for position, task in enumerate(plan):
+            task_id = task.get("task_id")
+            if task_id:
+                id_to_index[task_id] = position
+
+        def deps_of(task: dict[str, Any]) -> list[int]:
+            return [
+                id_to_index[value]
+                for value in task.get("depends_on", [])
+                if value in id_to_index
+            ]
+
+        def content_of(task: dict[str, Any]) -> str:
+            filename = task["file"]
+            if filename in pending:
+                return pending[filename]
+            return Path(filename).read_text(encoding="utf-8")
+
+        def run_symbol_task(task: dict[str, Any], content: str) -> dict[str, Any]:
+            path = Path(task["file"])
+            is_java = path.suffix.lower() == ".java"
+            if is_java:
+                code_slice = extract_java_class(content, task["symbol"], str(path))
+            elif "." in task["symbol"]:
+                class_name, method_name = task["symbol"].split(".", 1)
+                code_slice = extract_method(
+                    content,
+                    class_name,
+                    method_name,
+                    _python_method_line(content, task["symbol"]),
+                    str(path),
+                )
+            else:
+                code_slice = extract_symbol(content, task["symbol"], str(path))
+            prompt = (
+                f"Task: {task['instruction']}\n"
+                f"File: {task['relative_file']}\n"
+                f"Available imports:\n{code_slice.imports or '(none)'}\n\n"
+                f"Target source (replace this definition only):\n{code_slice.source}"
+            )
+            system = JAVA_CODER_SYSTEM if is_java else PYTHON_CODER_SYSTEM
+            attempts = _step_attempts()
+            attempt_prompt = prompt
+            last_error: Exception | None = None
+            usage: dict[str, Any] | None = None
+            call_id = ""
+            for _attempt in range(1, attempts + 1):
+                call_id = str(uuid.uuid4())
+                try:
+                    response, usage = call_model(
+                        role="coder",
+                        model=create_model(
+                            coder_model_name, provider=coder_provider
+                        ),
+                        provider=coder_provider,
+                        model_name=coder_model_name,
+                        system=system,
+                        prompt=attempt_prompt,
+                        step_id=make_step_id("implement_task"),
+                        call_id=call_id,
+                    )
+                    try:
+                        result = _json_object(response)
+                    except Exception:
+                        salvaged = _replacement_from_malformed_json(response)
+                        if not salvaged:
+                            raise
+                        result = {"replacement": salvaged}
+                    replacement = result.get("replacement")
+                    if not isinstance(replacement, str) or not replacement.strip():
+                        raise ValueError("Coder response needs a non-empty replacement")
+                    replacement = _validate_replacement(
+                        replacement, task["symbol"], path.suffix.lower()
+                    )
+                    return {
+                        "status": "ok",
+                        "kind": "replace",
+                        "old": code_slice.source,
+                        "new": replacement,
+                        "usage": usage,
+                        "call_id": call_id,
+                        "prompt": prompt,
+                        "system": system,
+                    }
+                except Exception as exc:
+                    last_error = exc
+                    attempt_prompt = (
+                        prompt
+                        + "\n\nYour previous response was rejected.\n"
+                        + f"Validation error: {str(exc)[:500]}\n"
+                        + 'Return ONLY a JSON object: {"replacement": "complete replacement '
+                        + 'source for the target definition"} with no markdown fences.'
+                    )
+            return {
+                "status": "error",
+                "error": f"模型返回内容未通过校验（尝试 {attempts} 次）：{last_error}",
+                "prompt": attempt_prompt,
+                "system": system,
+                "call_id": call_id,
+            }
+
+        def run_doc_task(task: dict[str, Any], content: str) -> dict[str, Any]:
+            path = Path(task["file"])
+            method_slice = extract_java_static_method(
+                content, task["symbol"], task["method"], str(path)
+            )
+            if _has_usage_example(method_slice.javadoc or ""):
+                return {"status": "skip"}
+            try:
+                comment = generate_javadoc_comment(task, method_slice)
+                return {
+                    "status": "ok",
+                    "kind": "doc",
+                    "comment": comment,
+                    "prompt": (
+                        f"Task: {task['instruction']}\n"
+                        f"File: {task['relative_file']}\n"
+                        f"Containing type: {task['symbol']}\n"
+                        f"Static method: {task['method']}\n"
+                        f"Method source:\n{method_slice.source}"
+                    ),
+                    "system": JAVA_DOC_CODER_SYSTEM,
+                }
+            except Exception as exc:
+                return {"status": "error", "error": str(exc)}
+
+        def run_task(task: dict[str, Any], content: str) -> dict[str, Any]:
+            if task.get("operation") == "add_static_javadoc":
+                return run_doc_task(task, content)
+            return run_symbol_task(task, content)
+
+        def task_diff(old: str, new: str) -> str:
+            import difflib
+
+            diff = list(
+                difflib.unified_diff(
+                    old.splitlines(),
+                    new.splitlines(),
+                    fromfile="before",
+                    tofile="after",
+                    lineterm="",
+                )
+            )
+            text_diff = "\n".join(diff)
+            return text_diff[:6000]
+
+        def line_range(content: str, snippet: str) -> tuple[int | None, int | None]:
+            offset = content.find(snippet)
+            if offset < 0:
+                return None, None
+            start_line = content.count("\n", 0, offset) + 1
+            return start_line, start_line + snippet.count("\n")
+
+        done: set[int] = set()
+        skipped: set[int] = set()
+        failed: set[int] = set()
+        failures: list[str] = []
+
+        while len(done) + len(skipped) + len(failed) < len(plan):
+            check_cancelled()
+            ready = [
+                position
+                for position, task in enumerate(plan)
+                if position not in done
+                and position not in skipped
+                and position not in failed
+                and all(
+                    dependency in done or dependency in skipped
+                    for dependency in deps_of(task)
+                )
+                and not any(
+                    dependency in failed for dependency in deps_of(task)
+                )
+            ]
+            if not ready:
+                for position, task in enumerate(plan):
+                    if position in done or position in skipped or position in failed:
+                        continue
+                    if any(dependency in failed for dependency in deps_of(task)):
+                        failed.add(position)
+                        failures.append(task["relative_file"])
+                        record_action(
+                            make_step_id("implement_task"),
+                            "failed",
+                            f"依赖失败，跳过：{task.get('task_id', task['relative_file'])}",
+                            "Agent",
+                            "上游任务失败，已跳过该任务。",
+                            details={"file": task["relative_file"]},
+                        )
+                break
+
+            batch: list[int] = []
+            batch_files: set[str] = set()
+            for position in ready:
+                task = plan[position]
+                same_file = task["file"] in batch_files
+                if same_file:
+                    # Only JavaDoc tasks may generate in parallel on one file.
+                    if task.get("operation") != "add_static_javadoc":
+                        continue
+                batch.append(position)
+                batch_files.add(task["file"])
+                if len(batch) >= max(1, task_concurrency):
+                    break
+
+            task_step_ids = {
+                position: make_step_id("implement_task") for position in batch
+            }
+            for position in sorted(batch):
+                task = plan[position]
+                task_label = task.get("method") or task["symbol"]
+                record_action(
+                    task_step_ids[position],
+                    "running",
+                    f"Coder 实施任务：{task['relative_file']} / {task_label}",
+                    "Coder",
+                    "正在调用模型生成修改…",
+                    model=f"{coder_provider}:{coder_model_name}",
+                    details={
+                        "file": task["relative_file"],
+                        "symbol": task["symbol"],
+                        "method": task.get("method"),
+                        "task_id": task.get("task_id"),
+                        "instruction": task.get("instruction"),
+                        "operation": task.get("operation"),
+                    },
+                )
+            snapshots = {
+                plan[position]["file"]: content_of(plan[position]) for position in batch
+            }
+            results: dict[int, dict[str, Any]] = {}
+            if len(batch) == 1:
+                position = batch[0]
+                results[position] = run_task(plan[position], snapshots[plan[position]["file"]])
+            else:
+                logger.info(
+                    "Dispatching Coder batch: %d task(s) -> %s",
+                    len(batch),
+                    [plan[position].get("symbol") for position in batch],
+                )
+                with ThreadPoolExecutor(max_workers=len(batch)) as pool:
+                    futures = {
+                        pool.submit(run_task, plan[position], snapshots[plan[position]["file"]]): position
+                        for position in batch
+                    }
+                    for future in as_completed(futures):
+                        position = futures[future]
+                        results[position] = future.result()
+
+            for position in sorted(batch):
+                task = plan[position]
+                logger.info(
+                    "Coder task %s: %s/%s",
+                    (results.get(position) or {}).get("status", "?"),
+                    task.get("relative_file"),
+                    task.get("method") or task.get("symbol"),
+                )
+                result = results.get(position, {"status": "error", "error": "no result"})
+                task_label = task.get("method") or task["symbol"]
+                if result["status"] == "skip":
+                    skipped.add(position)
+                    record_action(
+                        task_step_ids[position],
+                        "completed",
+                        f"跳过：{task['relative_file']} / {task_label}",
+                        "Coder",
+                        "目标位置已有文档，跳过重复修改。",
+                        details={
+                            "file": task["relative_file"],
+                            "symbol": task["symbol"],
+                            "method": task.get("method"),
+                            "task_id": task.get("task_id"),
+                        },
+                    )
+                    continue
+                if result["status"] == "error":
+                    failed.add(position)
+                    failures.append(task["relative_file"])
+                    record_action(
+                        task_step_ids[position],
+                        "failed",
+                        f"Coder 实施任务：{task['relative_file']} / {task_label}",
+                        "Coder",
+                        str(result.get("error") or "任务失败"),
+                        details={
+                            "file": task["relative_file"],
+                            "symbol": task["symbol"],
+                            "method": task.get("method"),
+                            "task_id": task.get("task_id"),
+                            "instruction": task.get("instruction"),
+                            "operation": task.get("operation"),
+                            "call_id": result.get("call_id"),
+                            "context": (
+                                (result.get("system") or "")
+                                + "\n\n"
+                                + (result.get("prompt") or "")
+                            ).strip(),
+                            "error": str(result.get("error") or "任务失败"),
+                        },
+                    )
+                    continue
+                current = content_of(task)
+                slice_start: int | None = None
+                slice_end: int | None = None
+                task_diff_text = ""
+                try:
+                    if result["kind"] == "replace":
+                        if current.count(result["old"]) != 1:
+                            raise ValueError("目标源码在文件中不唯一，无法安全替换")
+                        slice_start, slice_end = line_range(current, result["old"])
+                        task_diff_text = task_diff(result["old"], result["new"])
+                        updated = current.replace(result["old"], result["new"], 1)
+                        if task["file"].casefold().endswith(".java"):
+                            check_java_structure(updated, task["file"])
+                        else:
+                            check_syntax(updated, task["file"])
+                        pending[task["file"]] = updated
+                    else:
+                        method_slice = extract_java_static_method(
+                            current, task["symbol"], task["method"], task["file"]
+                        )
+                        slice_start, slice_end = line_range(current, method_slice.source)
+                        newline = "\r\n" if "\r\n" in current else "\n"
+                        formatted = _format_javadoc(
+                            result["comment"], method_slice.indentation, newline
+                        )
+                        if method_slice.javadoc_start is not None:
+                            start = current.rfind("\n", 0, method_slice.javadoc_start) + 1
+                            end = method_slice.javadoc_end
+                            if current.startswith(newline, end):
+                                end += len(newline)
+                            updated = current[:start] + formatted + current[end:]
+                        else:
+                            updated = (
+                                current[: method_slice.insertion_offset]
+                                + formatted
+                                + current[method_slice.insertion_offset :]
+                            )
+                        check_java_structure(updated, task["file"])
+                        task_diff_text = task_diff(current, updated)
+                        pending[task["file"]] = updated
+                    done.add(position)
+                    record_action(
+                        task_step_ids[position],
+                        "completed",
+                        f"Coder 实施任务：{task['relative_file']} / {task_label}",
+                        "Coder",
+                        "任务修改已暂存，等待统一写入。",
+                        details={
+                            "file": task["relative_file"],
+                            "symbol": task["symbol"],
+                            "method": task.get("method"),
+                            "task_id": task.get("task_id"),
+                            "slice_start_line": slice_start,
+                            "slice_end_line": slice_end,
+                            "diff": task_diff_text,
+                            "instruction": task.get("instruction"),
+                            "operation": task.get("operation"),
+                            "call_id": result.get("call_id"),
+                            "context": (
+                                (result.get("system") or "")
+                                + "\n\n"
+                                + (result.get("prompt") or "")
+                            ).strip(),
+                        },
+                    )
+                except Exception as exc:
+                    failed.add(position)
+                    failures.append(task["relative_file"])
+                    record_action(
+                        task_step_ids[position],
+                        "failed",
+                        f"Coder 实施任务：{task['relative_file']} / {task_label}",
+                        "Coder",
+                        f"暂存修改失败：{exc}",
+                        details={
+                            "file": task["relative_file"],
+                            "symbol": task["symbol"],
+                            "task_id": task.get("task_id"),
+                            "error": str(exc),
+                        },
+                    )
+
+        changed = sorted(pending)
+        summary = (
+            f"已完成 {len(done)} 个任务，失败 {len(failed)} 个，跳过 {len(skipped)} 个。"
+        )
+        record_action(
+            make_step_id("implement_task"),
+            "completed" if not failures else "failed",
+            "计划执行完成",
+            "Agent",
+            summary,
+            details={
+                "completed_tasks": len(done),
+                "failed_tasks": len(failed),
+                "skipped_tasks": len(skipped),
+                "changed_files": changed,
+            },
+        )
+        if failures:
+            logger.warning(
+                "implement_tasks finished with failures: %s",
+                failures[:10],
+            )
+        return {
+            "pending_files": pending,
+            "changed_files": changed if dry_run else [],
+            "current_task": len(plan),
+            "history": [summary],
+        }
+
     def validate_changes(state: AgentState) -> dict[str, Any]:
         check_cancelled()
         pending_files = state.get("pending_files", {})
         for filename, content in pending_files.items():
             path = Path(filename)
-            step_id = str(uuid.uuid4())
+            step_id = make_step_id("validate")
             record_action(
                 step_id,
                 "running",
@@ -1441,7 +2372,7 @@ def build_graph(
         pending = state.get("pending_files", {})
         for filename, content in pending.items():
             path = Path(filename)
-            step_id = str(uuid.uuid4())
+            step_id = make_step_id("apply_changes")
             relative_file = path.relative_to(root).as_posix()
             change = (
                 _build_file_change(
@@ -1485,6 +2416,59 @@ def build_graph(
         changed_files = sorted(
             Path(filename).relative_to(root).as_posix() for filename in pending
         )
+        build_command = os.getenv("AGENT_BUILD_COMMAND", "").strip()
+        if build_command:
+            build_step_id = make_step_id("build")
+            record_action(
+                build_step_id,
+                "running",
+                "构建项目",
+                "Agent",
+                f"运行构建命令：{build_command}",
+            )
+            try:
+                completed = subprocess.run(
+                    build_command,
+                    cwd=root,
+                    shell=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=600,
+                )
+            except subprocess.TimeoutExpired as exc:
+                record_action(
+                    build_step_id,
+                    "failed",
+                    "构建项目",
+                    "Agent",
+                    "构建超时（600 秒）。",
+                    details={"error": str(exc)},
+                )
+                raise RuntimeError("构建超时（600 秒）") from exc
+            if completed.returncode != 0:
+                output = ((completed.stdout or "") + (completed.stderr or "")).strip()
+                record_action(
+                    build_step_id,
+                    "failed",
+                    "构建项目",
+                    "Agent",
+                    f"构建失败（退出码 {completed.returncode}）。",
+                    details={"error": output[-2000:]},
+                )
+                raise RuntimeError(f"构建失败（退出码 {completed.returncode}）：{output[-2000:]}")
+            record_action(
+                build_step_id,
+                "completed",
+                "构建项目",
+                "Agent",
+                "构建命令执行成功。",
+            )
+        logger.info(
+            "run_agent success: thread=%s changed=%d files=%s",
+            thread_id,
+            len(changed_files),
+            changed_files[:10],
+        )
         log.write("run_succeeded", changed_files=changed_files)
         record_action(
             str(uuid.uuid4()),
@@ -1499,6 +2483,14 @@ def build_graph(
             "history": [f"completed: {', '.join(changed_files)}"],
         }
 
+    def route_after_plan(state: AgentState) -> str:
+        # A read-only request is fully answered by the Planner node; skip editing nodes.
+        if not state.get("plan"):
+            return END
+        if plan_only:
+            return END
+        return "implement_tasks"
+
     def route_after_implementation(state: AgentState) -> str:
         if state["current_task"] < len(state["plan"]):
             return "implement_next"
@@ -1507,21 +2499,30 @@ def build_graph(
     builder = StateGraph(AgentState)
     builder.add_node("index_repository", index_repository)
     builder.add_node("create_plan", create_plan)
-    builder.add_node("implement_next", implement_next)
+    builder.add_node("implement_tasks", implement_tasks)
     builder.add_node("validate_changes", validate_changes)
     builder.add_node("apply_changes", apply_changes)
     builder.add_edge(START, "index_repository")
     builder.add_edge("index_repository", "create_plan")
-    builder.add_edge("create_plan", "implement_next")
     builder.add_conditional_edges(
-        "implement_next",
-        route_after_implementation,
+        "create_plan",
+        route_after_plan,
         {
-            "implement_next": "implement_next",
-            "validate_changes": "validate_changes",
+            "implement_tasks": "implement_tasks",
+            END: END,
         },
     )
-    builder.add_edge("validate_changes", "apply_changes")
+    builder.add_edge("implement_tasks", "validate_changes")
+    def route_after_validation(state: AgentState) -> str:
+        if dry_run:
+            return END
+        return "apply_changes"
+
+    builder.add_conditional_edges(
+        "validate_changes",
+        route_after_validation,
+        {END: END, "apply_changes": "apply_changes"},
+    )
     builder.add_edge("apply_changes", END)
     return builder.compile(checkpointer=checkpointer)
 
@@ -1533,12 +2534,18 @@ def run_agent(
     thread_id: str,
     planner_model_name: str | None = None,
     coder_model_name: str | None = None,
-    planner_provider: str = "ollama",
+    planner_provider: str = "deepseek",
     coder_provider: str = "ollama",
     on_file_change: Callable[[dict[str, Any]], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     on_llm_call: Callable[[dict[str, Any]], None] | None = None,
     state_dir: Path | None = None,
+    on_answer: Callable[[str], None] | None = None,
+    task_concurrency: int = 3,
+    dry_run: bool = False,
+    resume_plan: list[dict[str, Any]] | None = None,
+    focus_file: str | None = None,
+    plan_only: bool = False,
 ) -> list[str]:
     planner_model_name = (
         _model_name_from_env("OLLAMA_PLANNER_MODEL", DEFAULT_PLANNER_MODEL)
@@ -1569,7 +2576,7 @@ def run_agent(
         coder_model=coder_model_name,
         request=task_text,
     )
-    initialization_step_id = str(uuid.uuid4())
+    initialization_step_id = make_step_id("initialize")
     log.write(
         "action_step",
         step_id=initialization_step_id,
@@ -1589,6 +2596,20 @@ def run_agent(
                 planner_model_name, provider=planner_provider
             )
             coder_model = create_model(coder_model_name, provider=coder_provider)
+            logger.info(
+                "run_agent start: thread=%s dry_run=%s plan_only=%s focus=%s "
+                "planner=%s/%s coder=%s/%s concurrency=%d task=%r",
+                thread_id,
+                dry_run,
+                plan_only,
+                focus_file,
+                planner_provider,
+                planner_model_name,
+                coder_provider,
+                coder_model_name,
+                task_concurrency,
+                task_text[:160],
+            )
             state_root = (
                 Path(state_dir).expanduser().resolve()
                 if state_dir is not None
@@ -1635,6 +2656,17 @@ def run_agent(
                 on_file_change=on_file_change,
                 should_cancel=should_cancel,
                 on_llm_call=on_llm_call,
+                task_concurrency=task_concurrency,
+                dry_run=dry_run,
+                resume_plan=resume_plan,
+                focus_file=focus_file,
+                plan_only=plan_only,
+            )
+            logger.info(
+                "LangGraph invoke: thread=%s plan_only=%s dry_run=%s",
+                thread_id,
+                plan_only,
+                dry_run,
             )
             result = graph.invoke(
                 {
@@ -1644,6 +2676,9 @@ def run_agent(
                 },
                 {"configurable": {"thread_id": thread_id}},
             )
+            answer = result.get("read_only_answer")
+            if answer and on_answer is not None:
+                on_answer(answer)
         return result["changed_files"]
     except Exception as exc:
         log.write("run_failed", error_type=type(exc).__name__, error=str(exc))

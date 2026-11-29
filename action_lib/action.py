@@ -115,16 +115,16 @@ class action_receiver:
 class action_trigger:
     def __init__(self, id):
         self.id = _tri(id)
-        self.action = ""
+        self.action = ''
 
     def is_matched(self):
         matched = True
-        log(f"===> [TRIGGER][{self.id}] matched: {matched}")
+        log(f'===> [TRIGGER][{self.id}] matched: {matched}')
         return matched
 
 
 class action:
-    def __init__(self, id, path="", simple=False):
+    def __init__(self, id, path='', simple=False):
         self.id = _act(id)
         self.trigger_list = []
         self.receiver_list = []
@@ -149,7 +149,7 @@ class action:
                 if trigger.id == tri.id:
                     is_contain = True
 
-        log(f"==> [ACTION][{self.id}] contains {trigger.id}: {is_contain}")
+        log(f'==> [ACTION][{self.id}] contains {trigger.id}: {is_contain}')
         return is_contain
 
     def is_matched(self):
@@ -163,11 +163,11 @@ class action:
                     matched = False
                     break
 
-        log(f"===> [ACTION][{self.id}] matched: {matched}")
+        log(f'===> [ACTION][{self.id}] matched: {matched}')
         return matched
 
     def execute(self):
-        log(f"===> [ACTION][{self.id}] execute")
+        log(f'===> [ACTION][{self.id}] execute')
 
         if self.is_simple:
             if os.path.exists(self.path):
@@ -175,7 +175,6 @@ class action:
         else:
             for receiver in self.receiver_list:
                 receiver.execute()
-
 
 class action_manager:
     def __init__(self):
@@ -321,10 +320,9 @@ def execute(trigger):
     elif isinstance(trigger, str):
         manager.execute(action_trigger(trigger))
 
-
 def execute_trigger(trigger_id):
     try:
-        tri_path = f"{PENDING_DIR}/{trigger_id}"
+        tri_path = f'{PENDING_DIR}/{trigger_id}'
         tri_path = move_action_file(tri_path, PROCESSING_DIR)
         trigger = action_trigger(trigger_id)
         execute(trigger)

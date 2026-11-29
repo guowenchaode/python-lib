@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { formatDateTime } from "../formatDateTime.js";
 import { formatDuration } from "../formatDuration.js";
 
@@ -126,8 +127,10 @@ export default function ActionSteps({
   showChatPrompt = false,
   onOpenCall,
   onOpenFile,
+  onOpenContext,
   now = Date.now(),
 }) {
+  const [openSteps, setOpenSteps] = useState({});
   if (!job) return null;
 
   const steps = job?.action_steps || [];
@@ -153,31 +156,75 @@ export default function ActionSteps({
         </article>
       )}
       {steps.map((step) => (
-        <article className={`chat-message execution-message ${step.status}`} key={step.id}>
+        <article
+          className={`chat-message execution-message ${step.status}${
+            step.status === "running" ? " active" : ""
+          }`}
+          key={step.id}
+        >
           <div className="message-heading">
-            <span className="message-role">{step.actor || "Agent"}</span>
+            <span className="message-role">
+              {step.status === "running" && (
+                <span className="step-light running" aria-hidden="true" />
+              )}
+              {step.status === "completed" && (
+                <span className="step-light completed" aria-hidden="true" />
+              )}
+              {step.status === "failed" && (
+                <span className="step-light failed" aria-hidden="true" />
+              )}
+              {step.status === "cancelled" && (
+                <span className="step-light cancelled" aria-hidden="true" />
+              )}
+              {step.actor || "Agent"}
+            </span>
             <small>
               <span className={`execution-status ${step.status}`}>{step.status}</span>
               {step.updated_at && ` · ${formatDateTime(step.updated_at)}`}
             </small>
-          </div>
-          <strong className="execution-step-title">{step.title}</strong>
-          <p>{step.action}</p>
-          {step.model && <div className="execution-process-meta">{step.model}</div>}
-          <OperationChips details={step.details} onOpenFile={onOpenFile} />
-          <StepTiming step={step} now={now} />
-          {step.status === "failed" && step.details?.error && (
-            <p className="step-error">错误：{step.details.error}</p>
-          )}
-          <ActionDetails details={step.details} />
-          {step.details?.call_id && onOpenCall && (
             <button
               type="button"
-              className="call-link"
-              onClick={() => onOpenCall(step.details.call_id)}
+              className="step-toggle"
+              onClick={() =>
+                setOpenSteps((current) => ({
+                  ...current,
+                  [step.id]: !current[step.id],
+                }))
+              }
             >
-              查看模型请求 / 返回
+              {openSteps[step.id] ? "收起" : "详情"}
             </button>
+          </div>
+          <strong className="execution-step-title">{step.title}</strong>
+          {openSteps[step.id] && (
+            <>
+              <p>{step.action}</p>
+              {step.model && <div className="execution-process-meta">{step.model}</div>}
+              <OperationChips details={step.details} onOpenFile={onOpenFile} />
+              <StepTiming step={step} now={now} />
+              {step.status === "failed" && step.details?.error && (
+                <p className="step-error">错误：{step.details.error}</p>
+              )}
+              <ActionDetails details={step.details} />
+              {step.details?.context && onOpenContext && (
+                <button
+                  type="button"
+                  className="call-link"
+                  onClick={() => onOpenContext(step)}
+                >
+                  查看上下文 / 请求
+                </button>
+              )}
+              {step.details?.call_id && onOpenCall && (
+                <button
+                  type="button"
+                  className="call-link"
+                  onClick={() => onOpenCall(step.details.call_id)}
+                >
+                  查看模型请求 / 返回
+                </button>
+              )}
+            </>
           )}
         </article>
       ))}

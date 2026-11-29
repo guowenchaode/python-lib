@@ -54,7 +54,9 @@ export default function QuickOpen({ workspace, onOpen, onClose }) {
         if (cancelled) return;
         setFiles(result.files || []);
         if (result.truncated) {
-          setError(`文件较多，仅索引前 ${result.count || result.files?.length} 个`);
+          setError(
+            `文件较多，仅索引前 ${result.count || result.files?.length || 0} 个（已跳过构建产物）`,
+          );
         }
       })
       .catch((requestError) => {

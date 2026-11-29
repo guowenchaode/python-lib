@@ -7,7 +7,9 @@ import { highlightSource, languageOfPath } from "../highlight.js";
 import ActionSteps from "../components/ActionSteps.jsx";
 import ActivityBar from "../components/ActivityBar.jsx";
 import FileSlicePicker from "../components/FileSlicePicker.jsx";
+import ExecutionFlow from "../components/ExecutionFlow.jsx";
 import MessageContent from "../components/MessageContent.jsx";
+import MessagePopup from "../components/MessagePopup.jsx";
 import SliceOutline from "../components/SliceOutline.jsx";
 import QuickOpen from "../components/QuickOpen.jsx";
 import CallModal from "../components/CallModal.jsx";
@@ -16,8 +18,8 @@ import StatusBar from "../components/StatusBar.jsx";
 import TokenUsage from "../components/TokenUsage.jsx";
 import WorkspaceTree from "../components/WorkspaceTree.jsx";
 
-const preferredPlanner = "deepseek-r1:8b";
-const preferredCoder = "qwen2.5-coder:1.5b";
+const preferredPlanner = { provider: "deepseek", model: "deepseek-reasoner" };
+const preferredCoder = { provider: "ollama", model: "qwen2.5-coder:1.5b" };
 const terminalStatuses = new Set(["succeeded", "failed", "cancelled"]);
 const maxContextSlices = 30;
 
@@ -66,18 +68,45 @@ function buildModelOptions(localModels, remoteModels) {
   ];
 }
 
-function resolveModelSelection(options, preferred, current, fallbackModel) {
-  const candidates = [preferred, current].filter(Boolean);
+function resolveModelSelection(options, preferred, current, fallback) {
+  const fallbackPreference =
+    typeof fallback === "string" ? { model: fallback } : fallback;
+  const candidates = [preferred, current, fallbackPreference].filter(Boolean);
   for (const candidate of candidates) {
     const match = options.find(
-      (option) => option.provider === candidate.provider && option.model === candidate.model,
+      (option) =>
+        option.provider === candidate.provider &&
+        option.model === candidate.model,
     );
     if (match) return match;
   }
   return (
-    options.find((option) => option.model === fallbackModel) ||
-    options[0] || { provider: "ollama", model: "" }
+    options.find((option) => option.model === fallbackPreference?.model) ||
+    options[0] ||
+    { provider: "ollama", model: "" }
   );
+}
+
+function syncUrl({ workspace, session }) {
+  if (typeof window === "undefined") return;
+  const params = new URLSearchParams(window.location.search);
+  if (workspace) params.set("workspace", workspace);
+  else params.delete("workspace");
+  if (session) params.set("session", session);
+  else params.delete("session");
+  params.delete("file");
+  const search = params.toString();
+  const next = `${window.location.pathname}${search ? `?${search}` : ""}${window.location.hash}`;
+  window.history.replaceState(null, "", next);
+}
+
+function persistUiState(payload) {
+  requestJson("/api/agent/ui-state", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  }).catch(() => {
+    /* local restore still works if the server rejects the update */
+  });
 }
 
 function SessionButton({ item, active, onClick, kind }) {
@@ -105,7 +134,7 @@ function SessionButton({ item, active, onClick, kind }) {
 export default function AgentPage() {
   const [models, setModels] = useState([]);
   const [deepseekModels, setDeepseekModels] = useState([]);
-  const [plannerProvider, setPlannerProvider] = useState("ollama");
+  const [plannerProvider, setPlannerProvider] = useState("deepseek");
   const [plannerModel, setPlannerModel] = useState("");
   const [coderProvider, setCoderProvider] = useState("ollama");
   const [coderModel, setCoderModel] = useState("");
@@ -129,6 +158,7 @@ export default function AgentPage() {
   const [attachments, setAttachments] = useState([]);
   const [contextSlices, setContextSlices] = useState([]);
   const [chatSessionId, setChatSessionId] = useState(null);
+  const [chatSessionTitle, setChatSessionTitle] = useState("");
   const [chatSessions, setChatSessions] = useState([]);
   const [chatMessages, setChatMessages] = useState([]);
   const [chatInput, setChatInput] = useState("");
@@ -136,6 +166,10 @@ export default function AgentPage() {
   const [chatError, setChatError] = useState("");
   const [chatHistoryError, setChatHistoryError] = useState("");
   const [chatSending, setChatSending] = useState(false);
+  const [messageQueue, setMessageQueue] = useState([]);
+  const [inputHistory, setInputHistory] = useState([]);
+  const [historyIndex, setHistoryIndex] = useState(-1);
+  const historyDraftRef = useRef("");
   const [jobSubmitting, setJobSubmitting] = useState(false);
   const [jobError, setJobError] = useState("");
   const [testBusy, setTestBusy] = useState(false);
@@ -145,6 +179,7 @@ export default function AgentPage() {
   const [activeJob, setActiveJob] = useState(null);
   const [activeJobId, setActiveJobId] = useState(null);
   const [preview, setPreview] = useState(null);
+  const [contextFile, setContextFile] = useState("");
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState("");
   const [slices, setSlices] = useState([]);
@@ -158,8 +193,40 @@ export default function AgentPage() {
   const [quickOpenVisible, setQuickOpenVisible] = useState(false);
   const [sessionUsage, setSessionUsage] = useState(null);
   const [copiedMessageKey, setCopiedMessageKey] = useState(null);
+  const [messageModal, setMessageModal] = useState(null);
+  const [optimizeBusy, setOptimizeBusy] = useState(false);
+  const [optimizeStatus, setOptimizeStatus] = useState(null);
+  const chatInputRef = useRef(null);
   const [clock, setClock] = useState(Date.now());
   const [retryBusy, setRetryBusy] = useState(false);
+  const [retryEditing, setRetryEditing] = useState(false);
+  const [retryTask, setRetryTask] = useState("");
+  const [retryPlanner, setRetryPlanner] = useState("");
+  const [retryCoder, setRetryCoder] = useState("");
+  const [executionDetailOpen, setExecutionDetailOpen] = useState(false);
+  const [chatMaximized, setChatMaximized] = useState(false);
+  const [autoPlan, setAutoPlan] = useState(() => {
+    try {
+      const stored = window.localStorage.getItem("agent.ui.auto-plan");
+      return stored === null ? true : stored === "1";
+    } catch {
+      return true;
+    }
+  });
+  const [flowVisible, setFlowVisible] = useState(false);
+  const [taskConcurrency, setTaskConcurrency] = useState(() => {
+    try {
+      const stored = Number(window.localStorage.getItem("agent.ui.task-concurrency"));
+      return stored >= 1 && stored <= 8 ? stored : 3;
+    } catch {
+      return 3;
+    }
+  });
+  const [planPreview, setPlanPreview] = useState(null);
+  const [planBusy, setPlanBusy] = useState(false);
+  const [planError, setPlanError] = useState("");
+  const [modelTestResults, setModelTestResults] = useState({});
+  const [modelTestBusy, setModelTestBusy] = useState({});
   const editorScrollRef = useRef(null);
   const [sidebarVisible, setSidebarVisible] = useState(true);
   const [chatVisible, setChatVisible] = useState(true);
@@ -255,15 +322,34 @@ export default function AgentPage() {
     refreshAgentHistory();
     refreshChatSessions();
     refreshSkills();
-    // Deep link: /agent/?workspace=D:\repo&file=path\to\file.py
+
+    // Deep link: /agent/?workspace=D:\repo&file=path\to\file.py&session=<id>
     const query = new URLSearchParams(window.location.search);
     const linkedWorkspace = query.get("workspace");
-    if (linkedWorkspace) {
-      setWorkspace(linkedWorkspace);
-      const linkedFile = query.get("file");
-      if (linkedFile) openWorkspaceFile(linkedFile, linkedWorkspace);
-    } else {
-      // Restore the previous workspace and chat session.
+    const linkedSession = query.get("session");
+    const linkedFile = query.get("file");
+
+    async function restoreUiState() {
+      if (linkedSession) {
+        await loadChatSession(linkedSession);
+        return;
+      }
+      if (linkedWorkspace) {
+        setWorkspace(linkedWorkspace);
+        if (linkedFile) openWorkspaceFile(linkedFile, linkedWorkspace);
+        return;
+      }
+      try {
+        const state = await requestJson("/api/agent/ui-state");
+        if (state.workspace) setWorkspace(state.workspace);
+        if (state.session_id) {
+          await loadChatSession(state.session_id);
+          return;
+        }
+        if (state.workspace) return;
+      } catch {
+        /* fall back to localStorage below */
+      }
       let storedWorkspace = "";
       let storedSession = "";
       try {
@@ -283,6 +369,8 @@ export default function AgentPage() {
         });
       }
     }
+
+    restoreUiState();
   }, []);
 
   useEffect(() => {
@@ -309,6 +397,19 @@ export default function AgentPage() {
   }, []);
 
   useEffect(() => {
+    if (!activeJob) return;
+    setRetryTask(activeJob.task || "");
+    setRetryPlanner(
+      modelKey(activeJob.planner_provider || "ollama", activeJob.planner_model || ""),
+    );
+    setRetryCoder(
+      modelKey(activeJob.coder_provider || "ollama", activeJob.coder_model || ""),
+    );
+    setRetryEditing(false);
+    setExecutionDetailOpen(!terminalStatuses.has(activeJob.status));
+  }, [activeJob?.id, activeJob?.status]);
+
+  useEffect(() => {
     setSessionPage((page) => Math.min(page, sessionPageCount));
   }, [sessionPageCount]);
 
@@ -325,12 +426,19 @@ export default function AgentPage() {
   }, [chatMessages, activeJob?.action_steps?.length, activeJob?.status, chatError, jobError]);
 
   useEffect(() => {
-    try {
-      window.localStorage.setItem("agent.ui.last-workspace", workspace);
-    } catch {
-      /* ignore storage failures */
-    }
-  }, [workspace]);
+    const trimmed = workspace.trim();
+    if (!trimmed) return undefined;
+    const timer = window.setTimeout(() => {
+      try {
+        window.localStorage.setItem("agent.ui.last-workspace", trimmed);
+      } catch {
+        /* ignore storage failures */
+      }
+      persistUiState({ workspace: trimmed });
+      syncUrl({ workspace: trimmed, session: chatSessionId });
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [workspace, chatSessionId]);
 
   useEffect(() => {
     if (!activeJobId) return undefined;
@@ -343,14 +451,14 @@ export default function AgentPage() {
     let cancelled = false;
     setSlices([]);
     setSlicesError("");
-    if (!preview?.path || !workspace.trim()) {
+    if (!contextFile || !workspace.trim()) {
       setSlicesLoading(false);
       return undefined;
     }
     setSlicesLoading(true);
     const query = new URLSearchParams({
       workspace: workspace.trim(),
-      path: preview.path,
+      path: contextFile,
     });
     requestJson(`/api/agent/workspace/slices?${query.toString()}`)
       .then((result) => {
@@ -365,7 +473,7 @@ export default function AgentPage() {
     return () => {
       cancelled = true;
     };
-  }, [preview?.path, workspace, slicesVersion]);
+  }, [contextFile, workspace, slicesVersion]);
 
   useEffect(() => {
     if (!activeJobId) return undefined;
@@ -420,20 +528,27 @@ export default function AgentPage() {
     try {
       const session = await requestJson(`/api/agent/chat-sessions/${encodeURIComponent(id)}`);
       setChatSessionId(session.id);
-      try {
-        window.localStorage.setItem("agent.ui.last-session-id", session.id);
-      } catch {
-        /* ignore storage failures */
-      }
+      setChatSessionTitle(session.title || "未命名会话");
       setChatMessages(session.messages);
       setSessionUsage(session.usage || null);
       setSkillId(session.skill_id);
       setComposerMode("chat");
       const sessionWorkspace = session.workspace || "";
       setWorkspace(sessionWorkspace);
+      try {
+        window.localStorage.setItem("agent.ui.last-session-id", session.id);
+      } catch {
+        /* ignore storage failures */
+      }
+      persistUiState({
+        workspace: sessionWorkspace,
+        session_id: session.id,
+      });
+      syncUrl({ workspace: sessionWorkspace, session: session.id });
       setAttachments(session.attachments);
       setContextSlices(session.context_slices || []);
       setPreview(null);
+      setContextFile("");
       if (session.current_file) {
         await openWorkspaceFile(session.current_file, sessionWorkspace);
       }
@@ -474,8 +589,10 @@ export default function AgentPage() {
       const job = await requestJson(`/api/agent/jobs/${encodeURIComponent(id)}`);
       setActiveJob(job);
       setActiveJobId(terminalStatuses.has(job.status) ? null : job.id);
+      setMessageQueue([]);
       setWorkspace(job.workspace);
       setPreview(null);
+      setContextFile("");
       setPlannerProvider(job.planner_provider);
       setPlannerModel(job.planner_model);
       setCoderProvider(job.coder_provider || "ollama");
@@ -492,6 +609,8 @@ export default function AgentPage() {
 
   function startNewChat() {
     setChatSessionId(null);
+    setChatSessionTitle("");
+    setMessageQueue([]);
     setChatMessages([]);
     setSessionUsage(null);
     setChatInput("");
@@ -507,6 +626,37 @@ export default function AgentPage() {
     } catch {
       /* ignore storage failures */
     }
+    persistUiState({ session_id: "" });
+    syncUrl({ workspace: workspace.trim(), session: null });
+  }
+
+  async function clearChatView() {
+    if (
+      isExecuting &&
+      !window.confirm("任务仍在执行，清空页面消息后后台任务会继续运行。确定清空？")
+    ) {
+      return;
+    }
+    if (chatSessionId) {
+      try {
+        await requestJson(
+          `/api/agent/chat-sessions/${encodeURIComponent(chatSessionId)}/clear`,
+          { method: "POST", body: JSON.stringify({}) },
+        );
+      } catch (error) {
+        setChatError(error.message);
+        return;
+      }
+    }
+    setChatMessages([]);
+    setSessionUsage(null);
+    setChatError("");
+    setJobError("");
+    setOptimizeStatus(null);
+    setActiveJob(null);
+    setActiveJobId(null);
+    setFlowVisible(false);
+    setExecutionDetailOpen(false);
   }
 
   async function browseFolder() {
@@ -519,12 +669,32 @@ export default function AgentPage() {
       if (result.workspace) {
         setWorkspace(result.workspace);
         setPreview(null);
+        setContextFile("");
       }
     } catch (error) {
       setJobError(error.message);
     } finally {
       setPickerBusy(false);
     }
+  }
+
+  function addPlanFiles(files) {
+    const root = workspace.trim();
+    if (!root) return;
+    const separator = root.includes("\\") ? "\\" : "/";
+    setAttachments((current) => {
+      const next = [...current];
+      for (const file of files || []) {
+        const absolute = `${root.replace(/[\\/]+$/, "")}${separator}${file.replace(/^[\\/]+/, "")}`;
+        if (
+          next.length < 20 &&
+          !next.some((item) => item.toLowerCase() === absolute.toLowerCase())
+        ) {
+          next.push(absolute);
+        }
+      }
+      return next;
+    });
   }
 
   async function pickAttachments(kind) {
@@ -564,6 +734,7 @@ export default function AgentPage() {
     try {
       const file = await requestJson(workspaceFileUrl(workspacePath.trim(), path));
       setPreview(file);
+      setContextFile(file.path || path);
     } catch (error) {
       setPreviewError(error.message);
     } finally {
@@ -583,18 +754,52 @@ export default function AgentPage() {
     }
   }
 
-  async function retryActiveJob() {
+  async function refreshActiveJob() {
+    if (!activeJobId) return;
+    try {
+      const job = await requestJson(
+        `/api/agent/jobs/${encodeURIComponent(activeJobId)}`,
+      );
+      setActiveJob((current) => ({
+        ...(current || {}),
+        ...job,
+        action_steps: job.action_steps || [],
+      }));
+    } catch (error) {
+      setJobError(error.message);
+    }
+  }
+
+  async function retryActiveJob(overrides = null) {
     if (!activeJob?.id) return;
     setRetryBusy(true);
     setJobError("");
     try {
+      const payload = overrides
+        ? {
+            task: overrides.task.trim(),
+            planner_provider: overrides.planner.provider,
+            planner_model: overrides.planner.model,
+            coder_provider: overrides.coder.provider,
+            coder_model: overrides.coder.model,
+          }
+        : { resume_failed: true };
       const queued = await requestJson(
         `/api/agent/jobs/${encodeURIComponent(activeJob.id)}/retry`,
-        { method: "POST", body: JSON.stringify({}) },
+        { method: "POST", body: JSON.stringify(payload) },
       );
       const now = new Date().toISOString();
       setActiveJob({
         ...activeJob,
+        ...(overrides
+          ? {
+              task: overrides.task.trim(),
+              planner_provider: overrides.planner.provider,
+              planner_model: overrides.planner.model,
+              coder_provider: overrides.coder.provider,
+              coder_model: overrides.coder.model,
+            }
+          : {}),
         id: queued.job_id,
         thread_id: queued.thread_id || activeJob.thread_id,
         status: "queued",
@@ -606,7 +811,15 @@ export default function AgentPage() {
         updated_at: now,
         usage: null,
       });
+      if (overrides) {
+        setPlannerProvider(overrides.planner.provider);
+        setPlannerModel(overrides.planner.model);
+        setCoderProvider(overrides.coder.provider);
+        setCoderModel(overrides.coder.model);
+        setRetryEditing(false);
+      }
       setActiveJobId(queued.job_id);
+      setFlowVisible(true);
       await refreshAgentHistory();
     } catch (error) {
       setJobError(error.message);
@@ -659,6 +872,9 @@ export default function AgentPage() {
           item.id === sessionId ? { ...item, title: updated.title } : item,
         ),
       );
+      if (chatSessionId === sessionId) {
+        setChatSessionTitle(updated.title);
+      }
       setRenamingSessionId(null);
     } catch (error) {
       setChatError(error.message);
@@ -702,41 +918,121 @@ export default function AgentPage() {
     setContextSlices((current) => [...current, slice]);
   }
 
-  async function sendAgentChat(event) {
-    event.preventDefault();
-    const message = chatInput.trim();
-    if (!message || !plannerModel) {
-      setChatError("请选择 Planner/Chat 模型并输入消息。");
+  async function optimizeChatInput() {
+    const text = chatInput.trim();
+    if (!text) {
+      setOptimizeStatus({ error: "先输入内容再优化" });
       return;
     }
-    if (skillId === "code-maintenance" && !workspace.trim()) {
-      setChatError("代码维护技能需要先选择 workspace。");
-      return;
+    setOptimizeBusy(true);
+    setOptimizeStatus(null);
+    try {
+      const result = await requestJson("/api/agent/optimize", {
+        method: "POST",
+        body: JSON.stringify({
+          text,
+          mode: composerMode === "task" ? "task" : "chat",
+        }),
+      });
+      setChatInput(result.text);
+      setOptimizeStatus({ ok: `已由 ${result.model} 优化，可继续编辑后发送` });
+      window.setTimeout(() => chatInputRef.current?.focus(), 0);
+    } catch (error) {
+      setOptimizeStatus({ error: error.message });
+    } finally {
+      setOptimizeBusy(false);
     }
+  }
+
+  function rememberInput(value) {
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    setInputHistory((current) => {
+      const next = [trimmed, ...current.filter((item) => item !== trimmed)].slice(0, 50);
+      try {
+        window.localStorage.setItem("agent.ui.input-history", JSON.stringify(next));
+      } catch {
+        /* ignore storage failures */
+      }
+      return next;
+    });
+    setHistoryIndex(-1);
+    historyDraftRef.current = "";
+  }
+
+  function navigateHistory(direction, textarea) {
+    if (!inputHistory.length) return;
+    if (historyIndex === -1 && direction === -1) {
+      historyDraftRef.current = chatInput;
+    }
+    let next = historyIndex + (direction === -1 ? 1 : -1);
+    if (next < -1) next = -1;
+    if (next > inputHistory.length - 1) next = inputHistory.length - 1;
+    setHistoryIndex(next);
+    const value = next === -1 ? historyDraftRef.current : inputHistory[next];
+    setChatInput(value);
+    if (optimizeStatus) setOptimizeStatus(null);
+    window.requestAnimationFrame(() => {
+      textarea.selectionStart = value.length;
+      textarea.selectionEnd = value.length;
+    });
+  }
+
+  function enqueueMessage(message) {
+    setMessageQueue((current) => [
+      ...current,
+      { id: window.crypto.randomUUID(), content: message },
+    ]);
+  }
+
+  function editQueuedMessage(item) {
+    setMessageQueue((current) => current.filter((queued) => queued.id !== item.id));
+    setChatInput(item.content);
+    setOptimizeStatus(null);
+    window.setTimeout(() => chatInputRef.current?.focus(), 0);
+  }
+
+  function removeQueuedMessage(id) {
+    setMessageQueue((current) => current.filter((queued) => queued.id !== id));
+  }
+
+  async function startChatMessage(message, showExecution = true) {
     setChatSending(true);
     setChatError("");
     const executionId = window.crypto.randomUUID();
-    setActiveJob({
-      id: executionId,
-      thread_id: chatSessionId || "new-session",
-      task: message,
-      workspace: workspace.trim(),
-      planner_provider: plannerProvider,
-      planner_model: plannerModel,
-      coder_provider: coderProvider,
-      coder_model: coderModel,
-      status: "running",
-      current_action: "正在处理聊天请求",
-      action_steps: [],
-    });
-    setActiveJobId(executionId);
+    if (showExecution) {
+      setActiveJob({
+        id: executionId,
+        thread_id: chatSessionId || "new-session",
+        task: message,
+        workspace: workspace.trim(),
+        planner_provider: plannerProvider,
+        planner_model: plannerModel,
+        coder_provider: coderProvider,
+        coder_model: coderModel,
+        status: "running",
+        current_action: "正在处理聊天请求",
+        action_steps: [],
+      });
+      setActiveJobId(executionId);
+    }
+    setChatMessages((current) => [
+      ...current,
+      {
+        role: "user",
+        content: message,
+        created_at: new Date().toISOString(),
+        pending: true,
+        total_tokens: 0,
+      },
+    ]);
     try {
       const result = await requestJson("/api/agent/chat", {
         method: "POST",
         body: JSON.stringify({
           session_id: chatSessionId,
           execution_id: executionId,
-          skill_id: skillId,
+          skill_id: "local-file-assistant",
           message,
           provider: plannerProvider,
           model: plannerModel,
@@ -744,11 +1040,13 @@ export default function AgentPage() {
           coder_model: coderModel,
           workspace: workspace.trim() || null,
           attachments,
-          current_file: preview?.path || null,
+          current_file: contextFile || null,
           context_slices: contextSlices,
+          plan: planPreview?.plan_text || null,
+          task_concurrency: taskConcurrency,
+          dry_run: composerMode !== "task",
         }),
       });
-      setChatInput("");
       setChatSessionId(result.session_id);
       await loadChatSession(result.session_id);
       await refreshChatSessions();
@@ -758,9 +1056,86 @@ export default function AgentPage() {
       setActiveJobId(null);
       setActiveJob(null);
       setChatError(error.message);
+      setChatMessages((current) =>
+        current.map((item, index) =>
+          index === current.length - 1 ? { ...item, pending: false, failed: true } : item,
+        ),
+      );
     } finally {
       setChatSending(false);
     }
+  }
+
+  async function draftPlan() {
+    const task = chatInput.trim();
+    if (!task) {
+      setPlanError("先输入要规划的任务");
+      return;
+    }
+    setPlanBusy(true);
+    setPlanError("");
+    try {
+      const result = await requestJson("/api/agent/plan", {
+        method: "POST",
+        body: JSON.stringify({
+          workspace: workspace.trim(),
+          task,
+          provider: "deepseek",
+          model: plannerProvider === "deepseek" ? plannerModel : "deepseek-chat",
+        }),
+      });
+      setPlanPreview(result);
+    } catch (error) {
+      setPlanError(error.message);
+    } finally {
+      setPlanBusy(false);
+    }
+  }
+
+  async function testSelectedModel(kind) {
+    const selection =
+      kind === "planner"
+        ? { provider: plannerProvider, model: plannerModel }
+        : { provider: coderProvider, model: coderModel };
+    if (!selection.model) return;
+    setModelTestBusy((current) => ({ ...current, [kind]: true }));
+    setModelTestResults((current) => ({ ...current, [kind]: null }));
+    const started = performance.now();
+    try {
+      await requestJson("/api/agent/test-model", {
+        method: "POST",
+        body: JSON.stringify(selection),
+      });
+      const elapsed = Math.round(performance.now() - started);
+      setModelTestResults((current) => ({
+        ...current,
+        [kind]: { ok: true, ms: elapsed },
+      }));
+    } catch (error) {
+      setModelTestResults((current) => ({
+        ...current,
+        [kind]: { ok: false, message: error.message },
+      }));
+    } finally {
+      setModelTestBusy((current) => ({ ...current, [kind]: false }));
+    }
+  }
+
+  async function askAgent(event) {
+    event?.preventDefault?.();
+    const message = chatInput.trim();
+    if (!message || !plannerModel) {
+      setChatError("请选择模型并输入要询问的内容。");
+      return;
+    }
+    if (!workspace.trim()) {
+      setChatError("Ask 需要一个 workspace 来读取文件上下文。");
+      return;
+    }
+    rememberInput(message);
+    setOptimizeStatus(null);
+    setChatInput("");
+    await startChatMessage(message, false);
   }
 
   async function submitAgentTask(event) {
@@ -772,7 +1147,9 @@ export default function AgentPage() {
     }
     setJobSubmitting(true);
     setJobError("");
-    setComposerMode("task");
+    rememberInput(task);
+    setChatInput("");
+    setOptimizeStatus(null);
     try {
       const job = await requestJson("/api/agent/run", {
         method: "POST",
@@ -783,12 +1160,18 @@ export default function AgentPage() {
           planner_model: plannerModel,
           coder_provider: coderProvider,
           coder_model: coderModel,
+          plan: planPreview?.plan_text || null,
+          task_concurrency: taskConcurrency,
+          dry_run: composerMode !== "task",
+          plan_only: !autoPlan,
+          focus_file: contextFile || null,
         }),
       });
       setChatInput("");
       setActiveJob({
         ...job,
         id: job.job_id,
+        plan_only: !autoPlan,
         task,
         workspace,
         planner_provider: plannerProvider,
@@ -798,9 +1181,54 @@ export default function AgentPage() {
         action_steps: [],
       });
       setActiveJobId(job.job_id);
+      setFlowVisible(true);
       await refreshAgentHistory();
     } catch (error) {
       setJobError(error.message);
+      setJobSubmitting(false);
+    }
+  }
+
+  async function confirmPlanExecution() {
+    if (!activeJob?.plan_only) return;
+    const tasks = planOnlyTasks;
+    if (!tasks.length) {
+      setJobError("没有可执行的计划任务。");
+      return;
+    }
+    setJobSubmitting(true);
+    setJobError("");
+    try {
+      const job = await requestJson("/api/agent/run", {
+        method: "POST",
+        body: JSON.stringify({
+          workspace: activeJob.workspace || workspace.trim(),
+          task: activeJob.task,
+          planner_provider: activeJob.planner_provider || plannerProvider,
+          planner_model: activeJob.planner_model || plannerModel,
+          coder_provider: activeJob.coder_provider || coderProvider,
+          coder_model: activeJob.coder_model || coderModel,
+          plan: activeJob.plan || null,
+          task_concurrency: activeJob.task_concurrency || taskConcurrency,
+          dry_run: Boolean(activeJob.dry_run),
+          focus_file: activeJob.focus_file || contextFile || null,
+          resume_plan: tasks,
+        }),
+      });
+      setActiveJob({
+        ...job,
+        id: job.job_id,
+        task: activeJob.task,
+        workspace: activeJob.workspace,
+        dry_run: activeJob.dry_run,
+        action_steps: [],
+      });
+      setActiveJobId(job.job_id);
+      setFlowVisible(true);
+      await refreshAgentHistory();
+    } catch (error) {
+      setJobError(error.message);
+    } finally {
       setJobSubmitting(false);
     }
   }
@@ -894,6 +1322,14 @@ export default function AgentPage() {
     return Math.max(0, end - start);
   })();
 
+  const executionTerminal = activeJob ? terminalStatuses.has(activeJob.status) : false;
+  const planOnlyTasks =
+    activeJob?.plan_only
+      ? activeJob.action_steps?.find((step) => step.details?.tasks)?.details
+          ?.tasks || []
+      : [];
+  const showExecutionDetails = executionDetailOpen;
+
   const streamError =
     chatError ||
     (jobError && (!activeJob || activeJob.status === "running") ? jobError : "");
@@ -952,6 +1388,7 @@ export default function AgentPage() {
                     onChange={(event) => {
                       setWorkspace(event.target.value);
                       setPreview(null);
+                      setContextFile("");
                     }}
                     placeholder="Workspace folder path"
                     spellCheck="false"
@@ -1217,7 +1654,7 @@ export default function AgentPage() {
               onReset={chatPane.reset}
             />
 
-            <aside className="agent-chat-pane" aria-label="Copilot Chat">
+            <aside className={`agent-chat-pane${chatMaximized ? " maximized" : ""}`} aria-label="Copilot Chat">
               <header className="chat-header">
                 <div className="chat-header-title">
                   <svg className="chat-header-icon" viewBox="0 0 24 24" aria-hidden="true">
@@ -1225,8 +1662,52 @@ export default function AgentPage() {
                     <path d="M18.4 15.2l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8Z" />
                   </svg>
                   <span>COPILOT CHAT</span>
+                  <span
+                    className="chat-header-session"
+                    title={chatSessionTitle || "新会话"}
+                  >
+                    {chatSessionTitle || "新会话"}
+                  </span>
                 </div>
                 <div className="chat-header-actions">
+                  <label
+                    className="auto-plan"
+                    title="勾选：计划生成后自动执行；取消勾选：生成计划后暂停，等待确认"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={autoPlan}
+                      onChange={(event) => {
+                        setAutoPlan(event.target.checked);
+                        try {
+                          window.localStorage.setItem(
+                            "agent.ui.auto-plan",
+                            event.target.checked ? "1" : "0",
+                          );
+                        } catch {
+                          /* ignore storage failures */
+                        }
+                      }}
+                    />
+                    自动执行 Plan
+                  </label>
+                  <button
+                    type="button"
+                    className="icon-button clear-button"
+                    title="清空页面历史消息（保留执行过程）"
+                    onClick={clearChatView}
+                  >
+                    Clear
+                  </button>
+                  <button
+                    type="button"
+                    className={`icon-button${chatMaximized ? " active" : ""}`}
+                    title={chatMaximized ? "还原聊天面板" : "最大化聊天面板"}
+                    aria-label="最大化聊天面板"
+                    onClick={() => setChatMaximized((value) => !value)}
+                  >
+                    ⛶
+                  </button>
                   <button
                     type="button"
                     className={`icon-button${historyOpen ? " active" : ""}`}
@@ -1264,6 +1745,46 @@ export default function AgentPage() {
                 </div>
               </header>
 
+              {activeJob && isExecuting && (
+                <div className="chat-pinned">
+                  <article className="pinned-task">
+                    <span className="message-role">You · 当前任务</span>
+                    <p>{activeJob.task}</p>
+                  </article>
+                  <div className="pinned-exec">
+                    <span className={`job-badge ${activeJob.status}`}>
+                      {activeJob.status}
+                    </span>
+                    {executionElapsed !== null && (
+                      <span className="execution-timer">
+                        ⏱ {formatDuration(executionElapsed)}
+                      </span>
+                    )}
+                    <span className="pinned-action">
+                      {activeJob.current_action || ""}
+                    </span>
+                    {isExecuting && (
+                      <button
+                        type="button"
+                        className="inline-stop"
+                        onClick={stopActiveJob}
+                        title="停止当前任务"
+                      >
+                        ■ 停止
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="call-link"
+                      onClick={() => setFlowVisible((value) => !value)}
+                    >
+                      {flowVisible ? "隐藏流程图" : "流程图"}
+                    </button>
+                  </div>
+                  {flowVisible && <ExecutionFlow job={activeJob} />}
+                </div>
+              )}
+
               <div className="chat-scroll">
                 <section className="chat-messages" aria-live="polite">
                   {chatMessages.map((item, index) => {
@@ -1296,6 +1817,28 @@ export default function AgentPage() {
                               </span>
                             )}
                             <small>{formatDateTime(item.created_at)} · {item.client_ip}</small>
+                            {item.failed && (
+                              <span className="message-failed">发送失败</span>
+                            )}
+                            {item.pending && (
+                              <span className="message-pending">发送中…</span>
+                            )}
+                            <button
+                              type="button"
+                              className="message-copy"
+                              title="查看完整消息"
+                              aria-label="查看完整消息"
+                              onClick={() =>
+                                setMessageModal({
+                                  role: item.role,
+                                  content: item.content,
+                                  model: item.model,
+                                  created_at: item.created_at,
+                                })
+                              }
+                            >
+                              ⤢
+                            </button>
                             <button
                               type="button"
                               className="message-copy"
@@ -1307,104 +1850,312 @@ export default function AgentPage() {
                             </button>
                           </span>
                         </div>
-                        <MessageContent content={item.content} workspace={workspace} />
+                        <div className="message-body">
+                          <MessageContent content={item.content} workspace={workspace} />
+                        </div>
                       </article>
                     );
                   })}
 
-                  {activeJob && (
-                    <section className="inline-execution" aria-label="执行过程">
-                      <div className="inline-execution-heading">
-                        <span>执行过程</span>
-                        <span className="inline-execution-actions">
-                          {executionElapsed !== null && (
-                            <span
-                              className="execution-timer"
-                              title="从任务开始到结束（或现在）的耗时"
-                            >
-                              ⏱ {formatDuration(executionElapsed)}
-                            </span>
-                          )}
+                  {planPreview && (
+                    <article className="chat-message plan-card">
+                      <div className="message-heading">
+                        <span className="message-role">执行计划</span>
+                        <span className="message-meta">
+                          <span className="model-chip online">
+                            ☁ 线上 {planPreview.model}
+                          </span>
+                          <small>独立规划 · 未发送上下文文件</small>
                           <button
                             type="button"
-                            className="call-link"
-                            onClick={() => setCallView({ jobId: activeJob.id })}
+                            className="message-copy"
+                            title="关闭计划"
+                            onClick={() => setPlanPreview(null)}
                           >
-                            全部请求
+                            ×
                           </button>
-                          {isExecuting && (
-                            <button
-                              type="button"
-                              className="inline-stop"
-                              onClick={stopActiveJob}
-                              title="停止当前任务"
-                            >
-                              ■ 停止
-                            </button>
-                          )}
-                          <span className={`job-badge ${activeJob.status}`}>
-                            {activeJob.status}
-                          </span>
                         </span>
                       </div>
-                      {activeJob.usage?.total_tokens > 0 && (
-                        <TokenUsage
-                          usage={activeJob.usage}
-                          label="本次执行 token"
-                          compact
-                        />
+                      {planPreview.summary && (
+                        <p className="plan-summary">{planPreview.summary}</p>
                       )}
-                      <ActionSteps
-                        job={activeJob}
-                        now={clock}
-                        onOpenCall={(callId) =>
-                          setCallView({ jobId: activeJob.id, callId })
-                        }
-                        onOpenFile={(file) =>
-                          openWorkspaceFile(
-                            file,
-                            activeJob.workspace || workspace,
-                          )
-                        }
-                      />
-                      {activeJob.changed_files?.length > 0 && (
-                        <div className="execution-changes">
-                          <span>更改文件</span>
-                          {activeJob.changed_files.map((file) => (
+                      <ol className="plan-tasks">
+                        {planPreview.tasks.map((task, index) => (
+                          <li key={`${task.step}-${index}`}>
+                            <strong>{index + 1}.</strong> {task.step}
+                            {task.files?.length > 0 && (
+                              <span className="plan-task-files">
+                                {task.files.join(", ")}
+                              </span>
+                            )}
+                          </li>
+                        ))}
+                      </ol>
+                      <div className="plan-context">
+                        <span>
+                          {planPreview.needs_context
+                            ? "建议加入上下文的文件："
+                            : "该计划不需要加入工作区文件。"}
+                        </span>
+                        {(planPreview.context_files || []).map((file) => (
+                          <button
+                            type="button"
+                            key={file}
+                            title={`添加 ${file} 到 Chat 上下文`}
+                            onClick={() => addPlanFiles([file])}
+                          >
+                            + {file}
+                          </button>
+                        ))}
+                        {planPreview.context_files?.length > 1 && (
+                          <button
+                            type="button"
+                            className="plan-add-all"
+                            onClick={() => addPlanFiles(planPreview.context_files)}
+                          >
+                            全部添加
+                          </button>
+                        )}
+                      </div>
+                    </article>
+                  )}
+
+                  {activeJob?.plan_only &&
+                    activeJob.status === "succeeded" &&
+                    planOnlyTasks.length > 0 && (
+                      <article className="chat-message plan-approval">
+                        <div className="message-heading">
+                          <span className="message-role">计划待确认</span>
+                          <small>{planOnlyTasks.length} 个子任务</small>
+                        </div>
+                        <p>
+                          计划已生成但未执行。确认后才开始调用 Coder 修改代码。
+                        </p>
+                        <div className="plan-approval-actions">
+                          <button
+                            type="button"
+                            className="retry-button"
+                            onClick={confirmPlanExecution}
+                            disabled={jobSubmitting}
+                          >
+                            {jobSubmitting ? "启动中…" : "▶ 确认执行"}
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary"
+                            onClick={() => {
+                              setActiveJob(null);
+                              setActiveJobId(null);
+                            }}
+                          >
+                            取消
+                          </button>
+                        </div>
+                      </article>
+                    )}
+
+                  {activeJob && (
+                    <section className="inline-execution" aria-label="执行过程">
+                      {!isExecuting && flowVisible && (
+                        <ExecutionFlow job={activeJob} />
+                      )}
+                      <article className="chat-message user execution-prompt">
+                        <div className="message-heading">
+                          <span className="message-role">You · 任务</span>
+                          <small>{formatDateTime(activeJob.created_at)}</small>
+                        </div>
+                        <div className="message-body">
+                          <MessageContent
+                            content={activeJob.task}
+                            workspace={activeJob.workspace || workspace}
+                          />
+                        </div>
+                      </article>
+                      {executionTerminal ? (
+                        <div className={`execution-summary ${activeJob.status}`}>
+                          <span className="execution-summary-status">
+                            {activeJob.status === "succeeded" &&
+                              (activeJob.dry_run ? "✓ 预览完成" : "✓ 已完成")}
+                            {activeJob.status === "failed" && "✕ 失败"}
+                            {activeJob.status === "cancelled" && "■ 已停止"}
+                          </span>
+                          <span className="execution-summary-meta">
+                            {activeJob.action_steps?.length
+                              ? `${activeJob.action_steps.length} 步`
+                              : "无步骤"}
+                            {executionElapsed !== null &&
+                              ` · ⏱ ${formatDuration(executionElapsed)}`}
+                            {activeJob.usage?.total_tokens > 0 &&
+                              ` · ${Number(activeJob.usage.total_tokens).toLocaleString()} tokens`}
+                          </span>
+                          <span className="inline-execution-actions">
                             <button
                               type="button"
-                              key={file}
-                              title={`打开 ${file}`}
-                              onClick={() =>
-                                openWorkspaceFile(
-                                  file,
-                                  activeJob.workspace || workspace,
-                                )
-                              }
+                              className="call-link"
+                              onClick={() => setCallView({ jobId: activeJob.id })}
                             >
-                              {file}
+                              全部请求
                             </button>
-                          ))}
+                            <button
+                              type="button"
+                              className="call-link"
+                              onClick={() => setFlowVisible((value) => !value)}
+                            >
+                              {flowVisible ? "隐藏流程图" : "流程图"}
+                            </button>
+                            <button
+                              type="button"
+                              className="call-link"
+                              onClick={refreshActiveJob}
+                            >
+                              刷新
+                            </button>
+                            <button
+                              type="button"
+                              className="execution-toggle"
+                              onClick={() => setExecutionDetailOpen((open) => !open)}
+                            >
+                              {executionDetailOpen ? "收起详情" : "查看详情"}
+                            </button>
+                          </span>
                         </div>
+                      ) : (
+                        <div className="inline-execution-heading">
+                          <span>执行过程</span>
+                          <span className="inline-execution-actions">
+                            {executionElapsed !== null && (
+                              <span
+                                className="execution-timer"
+                                title="从任务开始到结束（或现在）的耗时"
+                              >
+                                ⏱ {formatDuration(executionElapsed)}
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              className="call-link"
+                              onClick={() => setCallView({ jobId: activeJob.id })}
+                            >
+                              全部请求
+                            </button>
+                            <button
+                              type="button"
+                              className="call-link"
+                              onClick={() => setFlowVisible((value) => !value)}
+                            >
+                              {flowVisible ? "隐藏流程图" : "流程图"}
+                            </button>
+                            <button
+                              type="button"
+                              className="call-link"
+                              onClick={refreshActiveJob}
+                            >
+                              刷新
+                            </button>
+                            <button
+                              type="button"
+                              className="call-link"
+                              onClick={() => setExecutionDetailOpen((value) => !value)}
+                            >
+                              {executionDetailOpen ? "收起过程" : "展开过程"}
+                            </button>
+                            {isExecuting && (
+                              <button
+                                type="button"
+                                className="inline-stop"
+                                onClick={stopActiveJob}
+                                title="停止当前任务"
+                              >
+                                ■ 停止
+                              </button>
+                            )}
+                            <span className={`job-badge ${activeJob.status}`}>
+                              {activeJob.status}
+                            </span>
+                          </span>
+                        </div>
+                      )}
+                      {showExecutionDetails && (
+                        <>
+                          {activeJob.usage?.total_tokens > 0 && (
+                            <TokenUsage
+                              usage={activeJob.usage}
+                              label="本次执行 token"
+                              compact
+                            />
+                          )}
+                          <ActionSteps
+                            job={activeJob}
+                            now={clock}
+                            onOpenCall={(callId) =>
+                              setCallView({ jobId: activeJob.id, callId })
+                            }
+                            onOpenFile={(file) =>
+                              openWorkspaceFile(
+                                file,
+                                activeJob.workspace || workspace,
+                              )
+                            }
+                          />
+                          {activeJob.changed_files?.length > 0 && (
+                            <div className="execution-changes">
+                              <span>{activeJob.dry_run ? "拟修改文件" : "更改文件"}</span>
+                              {activeJob.changed_files.map((file) => (
+                                <button
+                                  type="button"
+                                  key={file}
+                                  title={`打开 ${file}`}
+                                  onClick={() =>
+                                    openWorkspaceFile(
+                                      file,
+                                      activeJob.workspace || workspace,
+                                    )
+                                  }
+                                >
+                                  {file}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      )}
+                      {showExecutionDetails && (
+                        <button
+                          type="button"
+                          className="execution-collapse"
+                          onClick={() => setExecutionDetailOpen(false)}
+                        >
+                          收起执行过程
+                        </button>
                       )}
                       {(activeJob.status === "failed" ||
                         activeJob.status === "cancelled") && (
                         <div className="execution-retry">
                           <p>
                             {activeJob.status === "failed"
-                              ? "执行未能完成，是否重试？"
+                              ? "执行未能完成，是否从失败子任务继续？"
                               : "执行已停止，是否重新执行？"}
                           </p>
                           <div className="execution-retry-actions">
                             {activeJob.execution_type === "task" ? (
-                              <button
-                                type="button"
-                                className="retry-button"
-                                onClick={retryActiveJob}
-                                disabled={retryBusy || isExecuting}
-                              >
-                                {retryBusy ? "重试中…" : "↻ 重试"}
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  className="retry-button"
+                                  onClick={() => retryActiveJob()}
+                                  disabled={retryBusy || isExecuting}
+                                >
+                                  {retryBusy ? "重试中…" : "↻ 重试"}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="secondary"
+                                  onClick={() => setRetryEditing((editing) => !editing)}
+                                  disabled={retryBusy}
+                                >
+                                  {retryEditing ? "收起编辑" : "✎ 修改任务/模型"}
+                                </button>
+                              </>
                             ) : (
                               <span className="retry-hint">
                                 聊天请求失败，请修改后重新发送消息。
@@ -1418,6 +2169,74 @@ export default function AgentPage() {
                               结束执行
                             </button>
                           </div>
+                          {retryEditing && activeJob.execution_type === "task" && (
+                            <div className="retry-editor">
+                              <label className="retry-editor-task">
+                                <span>任务提示词</span>
+                                <textarea
+                                  value={retryTask}
+                                  rows={3}
+                                  maxLength={20000}
+                                  onChange={(event) => setRetryTask(event.target.value)}
+                                />
+                              </label>
+                              <div className="retry-editor-models">
+                                <label>
+                                  <span title="思考模型">思考</span>
+                                  <select
+                                    value={retryPlanner}
+                                    onChange={(event) => setRetryPlanner(event.target.value)}
+                                    disabled={!availableModels.length}
+                                  >
+                                    {availableModels.map((option) => (
+                                      <option
+                                        key={modelKey(option.provider, option.model)}
+                                        value={modelKey(option.provider, option.model)}
+                                      >
+                                        {option.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </label>
+                                <label>
+                                  <span title="执行模型">执行</span>
+                                  <select
+                                    value={retryCoder}
+                                    onChange={(event) => setRetryCoder(event.target.value)}
+                                    disabled={!availableModels.length}
+                                  >
+                                    {availableModels.map((option) => (
+                                      <option
+                                        key={modelKey(option.provider, option.model)}
+                                        value={modelKey(option.provider, option.model)}
+                                      >
+                                        {option.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </label>
+                              </div>
+                              <button
+                                type="button"
+                                className="retry-button"
+                                disabled={
+                                  retryBusy ||
+                                  !retryTask.trim() ||
+                                  !retryPlanner ||
+                                  !retryCoder
+                                }
+                                onClick={() =>
+                                  retryActiveJob({
+                                    task: retryTask,
+                                    planner: splitModelKey(retryPlanner),
+                                    coder: splitModelKey(retryCoder),
+                                  })
+                                }
+                              >
+                                {retryBusy ? "重试中…" : "用修改后的内容重试"}
+                              </button>
+                            </div>
+                          )}
                         </div>
                       )}
                     </section>
@@ -1455,28 +2274,32 @@ export default function AgentPage() {
 
               <form
                 className="chat-composer"
-                onSubmit={composerMode === "task" ? submitAgentTask : sendAgentChat}
+                onSubmit={submitAgentTask}
               >
                 {sessionUsage?.total_tokens > 0 && (
                   <TokenUsage usage={sessionUsage} label="会话 token" />
                 )}
-                {preview?.path && (
-                  <div className="composer-context">
-                    <span className="context-chip" title={preview.path}>
-                      当前模块概览已加入上下文 · {fileNameOf(preview.path)}
-                    </span>
-                  </div>
-                )}
-                {preview?.path && (
-                  <FileSlicePicker
-                    workspace={workspace.trim()}
-                    path={preview.path}
-                    selectedSlices={contextSlices}
-                    onToggle={toggleContextSlice}
-                  />
-                )}
-                {contextSlices.length > 0 && (
-                  <div className="composer-context">
+                {(contextFile || contextSlices.length > 0) && (
+                  <div className="composer-context-row">
+                    {contextFile && (
+                      <button
+                        type="button"
+                        className="context-chip context-file"
+                        title={`已加入上下文：${contextFile}`}
+                        onClick={() => openWorkspaceFile(contextFile)}
+                        disabled={!workspace.trim()}
+                      >
+                        {fileNameOf(contextFile)}
+                      </button>
+                    )}
+                    {contextFile && (
+                      <FileSlicePicker
+                        workspace={workspace.trim()}
+                        path={contextFile}
+                        selectedSlices={contextSlices}
+                        onToggle={toggleContextSlice}
+                      />
+                    )}
                     {contextSlices.map((slice) => (
                       <button
                         type="button"
@@ -1549,53 +2372,63 @@ export default function AgentPage() {
                   </div>
                 )}
 
-                <div className="composer-box">
-                  <div className="composer-modes">
-                    <button
-                      type="button"
-                      className={composerMode === "chat" ? "selected" : ""}
-                      disabled={isExecuting}
-                      onClick={() => setComposerMode("chat")}
-                    >
-                      Chat
-                    </button>
-                    <button
-                      type="button"
-                      className={composerMode === "task" ? "selected" : ""}
-                      disabled={isExecuting}
-                      onClick={() => setComposerMode("task")}
-                    >
-                      Agent
-                    </button>
-                    <button
-                      type="button"
-                      className={`composer-config${composerConfigOpen ? " active" : ""}`}
-                      title={composerConfigOpen ? "收起模型设置" : "更多模型设置"}
-                      aria-label="更多模型设置"
-                      aria-expanded={composerConfigOpen}
-                      onClick={() => setComposerConfigOpen((open) => !open)}
-                    >
-                      ⚙
-                    </button>
+                {composerMode === "chat" && messageQueue.length > 0 && (
+                  <div className="composer-queue">
+                    <div className="composer-queue-head">
+                      <span>
+                        待发送 · {messageQueue.length}（当前回复结束后自动发送）
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setMessageQueue([])}
+                        title="清空排队消息"
+                      >
+                        清空
+                      </button>
+                    </div>
+                    {messageQueue.map((item) => (
+                      <div className="composer-queue-item" key={item.id}>
+                        <span className="composer-queue-text" title={item.content}>
+                          {item.content}
+                        </span>
+                        <span className="composer-queue-actions">
+                          <button
+                            type="button"
+                            title="取出并编辑、补充内容"
+                            aria-label="编辑排队消息"
+                            onClick={() => editQueuedMessage(item)}
+                          >
+                            ✎
+                          </button>
+                          <button
+                            type="button"
+                            title="移除排队消息"
+                            aria-label="移除排队消息"
+                            onClick={() => removeQueuedMessage(item.id)}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      </div>
+                    ))}
                   </div>
+                )}
+                {planError && (
+                  <p className="composer-status error">{planError}</p>
+                )}
+                {optimizeStatus && (
+                  <p
+                    className={`composer-status${optimizeStatus.error ? " error" : ""}`}
+                  >
+                    {optimizeStatus.error || optimizeStatus.ok}
+                  </p>
+                )}
+
+                <div className="composer-box">
+                  <div className="composer-bar">
                   <div className="composer-models">
                     <label>
-                      <span>Skill</span>
-                      <select
-                        value={skillId}
-                        disabled={isExecuting}
-                        onChange={(event) => {
-                          if (chatSessionId) startNewChat();
-                          setSkillId(event.target.value);
-                        }}
-                      >
-                        {skills.map((skill) => (
-                          <option key={skill.id} value={skill.id}>{skill.name}</option>
-                        ))}
-                      </select>
-                    </label>
-                    <label>
-                      <span>思考模型</span>
+                      <span title="思考模型">思考</span>
                       <select
                         value={availableModels.length ? modelKey(plannerProvider, plannerModel) : ""}
                         disabled={isExecuting || !availableModels.length}
@@ -1615,9 +2448,33 @@ export default function AgentPage() {
                           </option>
                         ))}
                       </select>
+                      <span className="model-test-row">
+                        <button
+                          type="button"
+                          className="model-test"
+                          onClick={() => testSelectedModel("planner")}
+                          disabled={isExecuting || modelTestBusy.planner || !plannerModel}
+                          title="测试思考模型连通性与响应耗时"
+                        >
+                          {modelTestBusy.planner ? "测试中…" : "测试"}
+                        </button>
+                        {modelTestResults.planner?.ok && (
+                          <span className="model-test-ok">
+                            ✓ {modelTestResults.planner.ms} ms
+                          </span>
+                        )}
+                        {modelTestResults.planner && !modelTestResults.planner.ok && (
+                          <span
+                            className="model-test-fail"
+                            title={modelTestResults.planner.message}
+                          >
+                            ✗ 失败
+                          </span>
+                        )}
+                      </span>
                     </label>
                     <label>
-                      <span>执行模型</span>
+                      <span title="执行模型">执行</span>
                       <select
                         value={availableModels.length ? modelKey(coderProvider, coderModel) : ""}
                         disabled={isExecuting || !availableModels.length}
@@ -1637,7 +2494,32 @@ export default function AgentPage() {
                           </option>
                         ))}
                       </select>
+                      <span className="model-test-row">
+                        <button
+                          type="button"
+                          className="model-test"
+                          onClick={() => testSelectedModel("coder")}
+                          disabled={isExecuting || modelTestBusy.coder || !coderModel}
+                          title="测试执行模型连通性与响应耗时"
+                        >
+                          {modelTestBusy.coder ? "测试中…" : "测试"}
+                        </button>
+                        {modelTestResults.coder?.ok && (
+                          <span className="model-test-ok">
+                            ✓ {modelTestResults.coder.ms} ms
+                          </span>
+                        )}
+                        {modelTestResults.coder && !modelTestResults.coder.ok && (
+                          <span
+                            className="model-test-fail"
+                            title={modelTestResults.coder.message}
+                          >
+                            ✗ 失败
+                          </span>
+                        )}
+                      </span>
                     </label>
+                  </div>
                   </div>
                   {modelError && (
                     <p className="composer-model-error">
@@ -1648,13 +2530,41 @@ export default function AgentPage() {
                     </p>
                   )}
                   <textarea
+                    ref={chatInputRef}
                     aria-label={composerMode === "task" ? "执行任务描述" : "聊天消息"}
                     value={chatInput}
-                    onChange={(event) => setChatInput(event.target.value)}
+                    onChange={(event) => {
+                      setChatInput(event.target.value);
+                      setHistoryIndex(-1);
+                      if (optimizeStatus) setOptimizeStatus(null);
+                    }}
                     onKeyDown={(event) => {
-                      if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                      if (
+                        event.key === "Enter" &&
+                        !event.shiftKey &&
+                        !event.nativeEvent.isComposing
+                      ) {
                         event.preventDefault();
                         event.currentTarget.form.requestSubmit();
+                        return;
+                      }
+                      if (event.key === "ArrowUp" && !event.shiftKey && !event.altKey) {
+                        const textarea = event.currentTarget;
+                        if (
+                          textarea.selectionStart === 0 ||
+                          historyIndex !== -1
+                        ) {
+                          event.preventDefault();
+                          navigateHistory(-1, textarea);
+                        }
+                      } else if (
+                        event.key === "ArrowDown" &&
+                        !event.shiftKey &&
+                        !event.altKey &&
+                        historyIndex !== -1
+                      ) {
+                        event.preventDefault();
+                        navigateHistory(1, event.currentTarget);
                       }
                     }}
                     placeholder={composerMode === "task"
@@ -1662,12 +2572,73 @@ export default function AgentPage() {
                       : "输入消息；可询问所选文件内容…"}
                   />
                   <div className="composer-footer">
-                    <span className="composer-hint">
-                      {composerMode === "task"
-                        ? "执行过程会实时显示在消息流中"
-                        : "Enter 发送 · Shift+Enter 换行"}
-                    </span>
+                    <div className="composer-footer-left">
+                      <div className="composer-modes">
+                      <button
+                      type="button"
+                      className={composerMode === "chat" ? "selected" : ""}
+                      disabled={isExecuting}
+                      onClick={() => setComposerMode("chat")}
+                      >
+                      Chat
+                      </button>
+                      <button
+                      type="button"
+                      className={composerMode === "task" ? "selected" : ""}
+                      disabled={isExecuting}
+                      onClick={() => setComposerMode("task")}
+                      >
+                      Agent
+                      </button>
+                      </div>
+                      </div>
                     <div className="composer-actions">
+                      <button
+                        type="button"
+                        className="composer-optimize"
+                        onClick={optimizeChatInput}
+                        disabled={optimizeBusy || !chatInput.trim() || isExecuting}
+                        title="用在线模型优化当前输入，替换输入框内容"
+                      >
+                        {optimizeBusy ? "优化中…" : "✨ 优化"}
+                      </button>
+                      <label
+                        className="composer-concurrency"
+                        title="同时执行的子任务数（1-8）"
+                      >
+                        并发
+                        <input
+                          type="number"
+                          min="1"
+                          max="8"
+                          value={taskConcurrency}
+                          disabled={isExecuting}
+                          onChange={(event) => {
+                            const next = Math.min(
+                              8,
+                              Math.max(1, Number(event.target.value) || 1),
+                            );
+                            setTaskConcurrency(next);
+                            try {
+                              window.localStorage.setItem(
+                                "agent.ui.task-concurrency",
+                                String(next),
+                              );
+                            } catch {
+                              /* ignore storage failures */
+                            }
+                          }}
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        className="composer-plan"
+                        onClick={draftPlan}
+                        disabled={planBusy || isExecuting || !chatInput.trim()}
+                        title="用在线模型生成执行计划（不发送上下文文件）"
+                      >
+                        {planBusy ? "规划中…" : "◇ Plan"}
+                      </button>
                       {isExecuting && activeJobId && (
                         <button
                           type="button"
@@ -1678,37 +2649,24 @@ export default function AgentPage() {
                           ■ 停止
                         </button>
                       )}
-                      {composerMode === "chat" && (
-                        <>
-                          <button
-                            type="button"
-                            className="composer-attach"
-                            title="添加文件"
-                            onClick={() => pickAttachments("files")}
-                          >
-                            + 文件
-                          </button>
-                          <button
-                            type="button"
-                            className="composer-attach"
-                            title="添加文件夹"
-                            onClick={() => pickAttachments("folder")}
-                          >
-                            + 目录
-                          </button>
-                        </>
-                      )}
+                      <button
+                        type="button"
+                        className="composer-ask"
+                        onClick={askAgent}
+                        disabled={chatSending || isExecuting || !chatInput.trim() || !plannerModel}
+                        title="仅聊天：用思考模型回答，不执行、不修改代码"
+                      >
+                        Ask
+                      </button>
                       <button
                         type="submit"
                         className="composer-send"
                         title="发送"
-                        disabled={composerMode === "task"
-                          ? isExecuting
-                          : chatSending || !plannerModel}
+                        disabled={
+                          isExecuting || !chatInput.trim() || !plannerModel || !workspace.trim()
+                        }
                       >
-                        {composerMode === "task"
-                          ? (isExecuting ? "执行中…" : "运行 Agent")
-                          : (chatSending ? "处理中…" : "发送")}
+                        {isExecuting ? "执行中…" : "发送"}
                       </button>
                     </div>
                   </div>
@@ -1774,7 +2732,10 @@ export default function AgentPage() {
                                 item={item}
                                 kind="chat"
                                 active={chatSessionId === item.id}
-                                onClick={() => loadChatSession(item.id)}
+                                onClick={() => {
+                                  setMessageQueue([]);
+                                  loadChatSession(item.id);
+                                }}
                               />
                               <div className="rail-session-actions">
                                 <button
@@ -1830,6 +2791,13 @@ export default function AgentPage() {
           </>
         )}
       </div>
+
+      {messageModal && (
+        <MessagePopup
+          message={messageModal}
+          onClose={() => setMessageModal(null)}
+        />
+      )}
 
       {quickOpenVisible && (
         <QuickOpen

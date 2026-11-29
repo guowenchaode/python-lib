@@ -1,5 +1,9 @@
+import logging
 import os
+import time
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 import httpx
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -9,11 +13,11 @@ SUPPORTED_PROVIDERS = frozenset({"ollama", "deepseek"})
 
 # Local generation can legitimately take many minutes on CPU or a cold model load,
 # so the read timeout is deliberately generous and configurable.
-DEFAULT_OLLAMA_TIMEOUT = 900.0
-DEFAULT_DEEPSEEK_TIMEOUT = 300.0
+DEFAULT_OLLAMA_TIMEOUT = 120.0
+DEFAULT_DEEPSEEK_TIMEOUT = 180.0
 DEFAULT_CONNECT_TIMEOUT = 10.0
 DEFAULT_MAX_RETRIES = 1
-DEFAULT_MAX_TOKENS = 2048
+DEFAULT_MAX_TOKENS = 8192
 
 
 def _env_number(name: str, default: float) -> float:
@@ -52,6 +56,31 @@ def model_timeout(provider: str) -> httpx.Timeout:
     )
 
 
+def deepseek_key_source() -> str:
+    """Name of the env var that supplies the DeepSeek key, or an empty string."""
+    if os.getenv("DEEPSEEK_API_KEY_CP", "").strip():
+        return "DEEPSEEK_API_KEY_CP"
+    if os.getenv("DEEPSEEK_API_KEY", "").strip():
+        return "DEEPSEEK_API_KEY"
+    return ""
+
+
+def deepseek_api_key() -> str:
+    """Prefer the project's *_CP variable, then the standard name."""
+    return (
+        os.getenv("DEEPSEEK_API_KEY_CP", "").strip()
+        or os.getenv("DEEPSEEK_API_KEY", "").strip()
+    )
+
+
+def mask_secret(value: str) -> str:
+    if not value:
+        return ""
+    if len(value) <= 8:
+        return "****"
+    return f"{value[:4]}…{value[-4:]}"
+
+
 def create_model(model_name: str, provider: str = "ollama") -> ChatOpenAI:
     provider = (provider or "ollama").strip().lower()
     if provider not in SUPPORTED_PROVIDERS:
@@ -66,9 +95,11 @@ def create_model(model_name: str, provider: str = "ollama") -> ChatOpenAI:
     }
 
     if provider == "deepseek":
-        api_key = os.getenv("DEEPSEEK_API_KEY_CP", "").strip()
+        api_key = deepseek_api_key()
         if not api_key:
-            raise RuntimeError("DEEPSEEK_API_KEY_CP must be set to use the DeepSeek API")
+            raise RuntimeError(
+                "DEEPSEEK_API_KEY_CP (or DEEPSEEK_API_KEY) must be set to use the DeepSeek API"
+            )
         return ChatOpenAI(
             base_url=os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
             api_key=api_key,
@@ -97,10 +128,36 @@ def _explain_model_error(provider: str, exc: Exception) -> str:
 
 def invoke(model: ChatOpenAI, messages: list[Any], provider: str = "ollama") -> Any:
     """Invoke a chat model with a readable error for timeouts and connection errors."""
+    model_name = str(getattr(model, "model_name", "model"))
+    prompt_chars = sum(
+        len(str(getattr(message, "content", ""))) for message in messages
+    )
+    started = time.monotonic()
+    logger.info(
+        "LLM request: provider=%s model=%s messages=%d prompt_chars=%d",
+        provider,
+        model_name,
+        len(messages),
+        prompt_chars,
+    )
     try:
-        return model.invoke(messages)
+        response = model.invoke(messages)
     except Exception as exc:  # noqa: BLE001 - surfaced to the caller as RuntimeError
+        logger.warning(
+            "LLM request failed after %.1fs: provider=%s model=%s error=%s",
+            time.monotonic() - started,
+            provider,
+            model_name,
+            exc,
+        )
         raise RuntimeError(_explain_model_error(provider, exc)) from exc
+    logger.info(
+        "LLM response: provider=%s model=%s duration=%.1fs",
+        provider,
+        model_name,
+        time.monotonic() - started,
+    )
+    return response
 
 
 def estimate_tokens(text: str) -> int:

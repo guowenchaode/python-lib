@@ -132,18 +132,24 @@ export default function CallModal({ jobId, callId = null, onClose, onSelect }) {
 
           {!loading && !error && call && (
             <article>
-              <p className="call-meta call-modal-meta">
+              <p className={`call-meta call-modal-meta${call.pending ? " pending" : ""}`}>
                 <span className={`call-role ${call.role}`}>{call.role}</span>{" "}
                 {call.model} · {call.provider} · {call.duration_ms} ms ·{" "}
                 {formatDateTime(call.created_at)}
-                {call.error ? " · 调用失败" : ""}
+                {call.error ? " · 调用失败" : call.pending ? " · 正在等待返回" : ""}
               </p>
               <CallSection title="系统提示词" content={call.system_prompt} />
               <CallSection title="请求上下文 / 用户输入" content={call.user_prompt} />
               <CallSection
                 title="模型返回"
                 content={call.response}
-                emptyText="（没有返回内容）"
+                emptyText={
+                  call.error
+                    ? "（没有返回内容，调用失败）"
+                    : call.pending
+                      ? "（模型正在生成，返回后刷新可见）"
+                      : "（没有返回内容）"
+                }
               />
               {call.error && <CallSection title="错误" content={call.error} />}
             </article>

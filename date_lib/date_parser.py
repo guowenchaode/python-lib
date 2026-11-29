@@ -42,9 +42,9 @@ from socket_lib.socket_client import send_heart_beat
 
 ########################################
 def build_arg_parser():
-    parser = argparse.ArgumentParser(description="Action")
-    parser.add_argument("--action", dest="action", required=False, help="action")
-    parser.add_argument("--text", dest="text", required=False, help="text")
+    parser = argparse.ArgumentParser(description='Action')
+    parser.add_argument('--action', dest='action', required=False, help='action')
+    parser.add_argument('--text', dest='text', required=False, help='text')
     args, left = parser.parse_known_args()
     return args
 
@@ -71,17 +71,14 @@ MESSAGE_FILE = f"{current_dir}/last-plan.localtest.txt"
 def load_last_plan():
     return read_file(MESSAGE_FILE)
 
-
 def save_last_plan(message):
     return write_file(MESSAGE_FILE, message, False)
-
 
 def parse_date_list_java(reg_list):
     command = f"java utils.function.DateParser {reg_list}"
     rs, e = execute(command)
     result = to_json(rs)
     return result
-
 
 def parse_date(reg):
     command = f"java utils.function.DateParser {reg}"

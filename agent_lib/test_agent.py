@@ -807,7 +807,85 @@ class GraphWorkflowTests(unittest.TestCase):
             self.assertTrue(all(task["instruction"] for task in validated))
 
 
-    def test_unsupported_request_fails_fast_with_chat_hint(self) -> None:
+    def test_explicit_read_only_mode_skips_coder(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "sample.py").write_text("def greet():\n    pass\n", encoding="utf-8")
+            planner = FakeModel([json.dumps({"mode": "read_only", "tasks": []})])
+            coder = FakeModel(["Only greet() exists."])
+            events: list[dict] = []
+            with EventLog(
+                root / ".agent_logs" / "e.jsonl",
+                event_callback=lambda event: events.append(event),
+            ) as log:
+                with SqliteSaver.from_conn_string(
+                    str(root / ".agent_logs" / "s.sqlite3")
+                ) as saver:
+                    graph = build_graph(root, planner, coder, log, saver)
+                    result = graph.invoke(
+                        {
+                            "repo_root": str(root),
+                            "task_text": "Summarise sample.py without editing it",
+                            "history": [],
+                        },
+                        {"configurable": {"thread_id": "mode-readonly"}},
+                    )
+
+            self.assertEqual(result["changed_files"], [])
+            self.assertIn("greet()", result["read_only_answer"])
+            # The analyst model answered; the editing coder never ran.
+            self.assertEqual(len(coder.prompts), 1)
+            self.assertIn("read-only", coder.prompts[0].lower())
+
+    def test_read_only_mode_with_stray_edit_tasks_is_answered(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "sample.py").write_text(
+                "class Skill:\n    name = 'x'\n", encoding="utf-8"
+            )
+            planner = FakeModel(
+                [
+                    json.dumps(
+                        {
+                            "mode": "read_only",
+                            "tasks": [
+                                {
+                                    "file": "sample.py",
+                                    "symbol": "Skill",
+                                    "operation": "add_static_javadoc",
+                                    "instruction": "List what each skill does.",
+                                }
+                            ],
+                        }
+                    )
+                ]
+            )
+            coder = FakeModel(["The file defines a Skill class with a name attribute."])
+            events: list[dict] = []
+            with EventLog(
+                root / ".agent_logs" / "e.jsonl",
+                event_callback=lambda event: events.append(event),
+            ) as log:
+                with SqliteSaver.from_conn_string(
+                    str(root / ".agent_logs" / "s.sqlite3")
+                ) as saver:
+                    graph = build_graph(root, planner, coder, log, saver)
+                    result = graph.invoke(
+                        {
+                            "repo_root": str(root),
+                            "task_text": "Review this file. Do not modify any code.",
+                            "history": [],
+                        },
+                        {"configurable": {"thread_id": "mode-stray"}},
+                    )
+
+            self.assertEqual(result["changed_files"], [])
+            self.assertIn("Skill class", result["read_only_answer"])
+            titles = [event.get("title") for event in events if event.get("event") == "action_step"]
+            self.assertIn("只读分析：回答请求", titles)
+            self.assertFalse([t for t in titles if t and t.startswith("Coder ")])
+
+    def test_read_only_request_is_answered_instead_of_failing(self) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "sample.py").write_text("def greet():\n    pass\n", encoding="utf-8")
@@ -821,6 +899,7 @@ class GraphWorkflowTests(unittest.TestCase):
                     )
                 ]
             )
+            coder = FakeModel(["sample.py exposes only a greet() function."])
             event_path = root / ".agent_logs" / "events.jsonl"
             checkpoint_path = root / ".agent_logs" / "sessions.sqlite3"
             events: list[dict] = []
@@ -829,28 +908,36 @@ class GraphWorkflowTests(unittest.TestCase):
                 event_path, event_callback=lambda event: events.append(event)
             ) as log:
                 with SqliteSaver.from_conn_string(str(checkpoint_path)) as saver:
-                    graph = build_graph(root, planner, FakeModel([]), log, saver)
-                    with self.assertRaisesRegex(ValueError, "Chat 模式"):
-                        graph.invoke(
-                            {
-                                "repo_root": str(root),
-                                "task_text": "List files related to MapActivity",
-                                "history": [],
-                            },
-                            {"configurable": {"thread_id": "unsupported"}},
-                        )
+                    graph = build_graph(root, planner, coder, log, saver)
+                    result = graph.invoke(
+                        {
+                            "repo_root": str(root),
+                            "task_text": "List files related to MapActivity",
+                            "history": [],
+                        },
+                        {"configurable": {"thread_id": "readonly"}},
+                    )
 
             # A read-only request must not trigger a repair round-trip.
             self.assertEqual(len(planner.prompts), 1)
-            failed = [
-                event
+            self.assertEqual(result["changed_files"], [])
+            self.assertIn("greet()", result["read_only_answer"])
+
+            titles = [
+                (event.get("title"), event.get("status"))
                 for event in events
                 if event.get("event") == "action_step"
-                and event.get("status") == "failed"
-                and event.get("title") == "Planner 分析并制定计划"
             ]
-            self.assertTrue(failed)
-            self.assertIn("Chat 模式", failed[-1]["action"])
+            self.assertIn(("Planner 分析并制定计划", "failed"), titles)
+            self.assertIn(("只读分析：回答请求", "running"), titles)
+            self.assertIn(("只读分析：回答请求", "completed"), titles)
+            # No editing nodes ran.
+            self.assertFalse(
+                [title for title, _status in titles if title and title.startswith("Coder ")]
+            )
+            self.assertFalse(
+                [title for title, _status in titles if title and title.startswith("写入文件")]
+            )
 
 
 class ConversationTests(unittest.TestCase):

@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import unittest
@@ -13,6 +14,8 @@ from agent_lib.client import create_model, model_timeout
 from agent_lib.orchestrator import AgentCancelled
 from agent_lib.web_server import (
     AgentChatRequest,
+    AgentPlanRequest,
+    AgentRetryRequest,
     AgentRunRequest,
     AgentWebService,
 )
@@ -395,6 +398,66 @@ class OllamaChatServiceTests(unittest.TestCase):
                 stored["context_slices"],
                 [{"path": "src/main.py", "symbol": "Reader.read", "line": 6}],
             )
+
+    def test_chat_includes_plan_from_online_planner(self) -> None:
+        with TemporaryDirectory() as directory:
+            service = AgentWebService(chat_db_path=Path(directory) / "history.sqlite3")
+            fake_model = Mock()
+            fake_model.invoke.return_value = Mock(content="planned answer")
+            request = AgentChatRequest(
+                skill_id="local-file-assistant",
+                provider="ollama",
+                model="small-model",
+                message="List the skills",
+                plan='{"summary":"inspect skills.py","tasks":[{"step":"read skills.py"}]}',
+            )
+            with (
+                patch.object(service, "list_models", return_value=["small-model"]),
+                patch("agent_lib.web_server.create_model", return_value=fake_model),
+            ):
+                service.agent_chat(request, "192.0.2.70")
+
+        system_content = fake_model.invoke.call_args.args[0][0].content
+        self.assertIn("Online execution plan", system_content)
+        self.assertIn("read skills.py", system_content)
+
+    def test_chat_includes_full_current_file_when_no_slices(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "workspace"
+            source = workspace / "src" / "main.py"
+            source.parent.mkdir(parents=True)
+            source.write_text(
+                "def first():\n"
+                "    return 'first-body'\n\n\n"
+                "class Reader:\n"
+                "    def read(self):\n"
+                "        return 'selected-method'\n",
+                encoding="utf-8",
+            )
+            service = AgentWebService(chat_db_path=root / "history.sqlite3")
+            fake_model = Mock()
+            fake_model.invoke.return_value = Mock(content="The file defines two functions.")
+            request = AgentChatRequest(
+                skill_id="local-file-assistant",
+                provider="ollama",
+                model="small-model",
+                message="Explain this file.",
+                workspace=str(workspace),
+                current_file="src/main.py",
+            )
+
+            with (
+                patch.object(service, "list_models", return_value=["small-model"]),
+                patch("agent_lib.web_server.create_model", return_value=fake_model),
+            ):
+                service.agent_chat(request, "192.0.2.23")
+
+            system_content = fake_model.invoke.call_args.args[0][0].content
+            self.assertIn("File content:", system_content)
+            self.assertIn("return 'first-body'", system_content)
+            self.assertIn("return 'selected-method'", system_content)
+            self.assertIn("never ask the user to paste", system_content)
 
     def test_current_open_file_cannot_escape_workspace(self) -> None:
         with TemporaryDirectory() as directory:
@@ -845,6 +908,46 @@ class OllamaChatServiceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Only failed or cancelled"):
                 service.queue_retry(retried["job_id"])
 
+    def test_retry_accepts_prompt_and_model_overrides(self) -> None:
+        with TemporaryDirectory() as directory:
+            service = AgentWebService(chat_db_path=Path(directory) / "history.sqlite3")
+            request = AgentRunRequest(
+                workspace=directory,
+                task="Old task",
+                planner_model="planner-model",
+                coder_model="coder-model",
+            )
+            with (
+                patch.object(
+                    service,
+                    "list_models",
+                    return_value=["planner-model", "coder-model", "other-model"],
+                ),
+                patch("agent_lib.web_server.run_agent", side_effect=RuntimeError("boom")),
+            ):
+                first = service.queue_agent(request, "192.0.2.51")
+                service.run_job(first["job_id"])
+                retried = service.queue_retry(
+                    first["job_id"],
+                    "192.0.2.51",
+                    AgentRetryRequest(
+                        task="Updated task",
+                        planner_model="other-model",
+                        coder_model="coder-model",
+                    ),
+                )
+                with self.assertRaisesRegex(ValueError, "not available"):
+                    service.queue_retry(
+                        first["job_id"],
+                        "192.0.2.51",
+                        AgentRetryRequest(task="Another", planner_model="missing-model"),
+                    )
+
+            retried_job = service.get_job(retried["job_id"])
+            self.assertEqual(retried_job["task"], "Updated task")
+            self.assertEqual(retried_job["planner_model"], "other-model")
+            self.assertEqual(retried_job["coder_model"], "coder-model")
+
     def test_action_steps_record_started_at_and_keep_it_on_update(self) -> None:
         with TemporaryDirectory() as directory:
             service = AgentWebService(chat_db_path=Path(directory) / "history.sqlite3")
@@ -892,25 +995,156 @@ class OllamaChatServiceTests(unittest.TestCase):
             base = Path(directory)
             root = base / "repo"
             (root / "pkg").mkdir(parents=True)
+            (root / "src").mkdir()
             (root / "node_modules").mkdir()
             (root / ".git").mkdir()
+            (root / "build").mkdir()
             (root / "a.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "App.java").write_text("class App {}\n", encoding="utf-8")
+            (root / "App.class").write_bytes(b"\xca\xfe")
             (root / "pkg" / "b.py").write_text("y = 1\n", encoding="utf-8")
+            (root / "src" / "Plan.java").write_text("class Plan {}\n", encoding="utf-8")
+            (root / "build" / "Plan.java").write_text("class Plan {}\n", encoding="utf-8")
             (root / "node_modules" / "x.js").write_text("", encoding="utf-8")
             (root / ".git" / "config").write_text("", encoding="utf-8")
             (root / ".hidden.py").write_text("", encoding="utf-8")
             service = AgentWebService(chat_db_path=base / "db" / "history.sqlite3")
 
             result = service.workspace_search_files(str(root))
+            files = set(result["files"])
 
-            self.assertEqual(result["files"], ["a.py", "pkg/b.py"])
-            self.assertEqual(result["count"], 2)
+            self.assertIn("a.py", files)
+            self.assertIn("App.java", files)
+            self.assertIn("pkg/b.py", files)
+            self.assertIn("src/Plan.java", files)
+            self.assertNotIn("App.class", files)
+            self.assertNotIn("build/Plan.java", files)
+            self.assertNotIn("node_modules/x.js", files)
             self.assertFalse(result["truncated"])
 
             with patch("agent_lib.web_server.MAX_WORKSPACE_SEARCH_FILES", 1):
                 truncated = service.workspace_search_files(str(root))
-            self.assertEqual(truncated["files"], ["a.py"])
+            self.assertEqual(len(truncated["files"]), 1)
             self.assertTrue(truncated["truncated"])
+
+    def test_ui_state_roundtrip_and_auto_updates(self) -> None:
+        with TemporaryDirectory() as directory:
+            service = AgentWebService(chat_db_path=Path(directory) / "history.sqlite3")
+
+            self.assertEqual(service.get_ui_state()["workspace"], "")
+            service.save_ui_state(workspace="D:\\repo", session_id="session-1")
+            state = service.get_ui_state()
+            self.assertEqual(state["workspace"], "D:\\repo")
+            self.assertEqual(state["session_id"], "session-1")
+
+            service.save_ui_state(session_id="")
+            cleared = service.get_ui_state()
+            self.assertEqual(cleared["session_id"], "")
+            self.assertEqual(cleared["workspace"], "D:\\repo")
+
+            workspace = str(Path(directory).resolve())
+            request = AgentRunRequest(
+                workspace=workspace,
+                task="Persist workspace",
+                planner_model="planner-model",
+                coder_model="coder-model",
+            )
+            with patch.object(
+                service, "list_models", return_value=["planner-model", "coder-model"]
+            ):
+                service.queue_agent(request, "192.0.2.60")
+            self.assertEqual(service.get_ui_state()["workspace"], workspace)
+
+    def test_draft_plan_forces_online_model_and_filters_files(self) -> None:
+        with TemporaryDirectory() as directory:
+            base = Path(directory)
+            workspace = base / "repo"
+            (workspace / "src").mkdir(parents=True)
+            (workspace / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+            service = AgentWebService(chat_db_path=base / "history.sqlite3")
+            plan_json = json.dumps(
+                {
+                    "summary": "Add validation",
+                    "needs_context": True,
+                    "context_files": [
+                        "src/app.py",
+                        "../outside.py",
+                        "missing.py",
+                    ],
+                    "tasks": [
+                        {"step": "Read app.py", "files": ["src/app.py"]},
+                        {"step": "Add a check", "files": ["src/app.py", "nope.py"]},
+                    ],
+                }
+            )
+            with (
+                patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-key"}),
+                patch(
+                    "agent_lib.web_server.complete_with_usage",
+                    return_value=(
+                        plan_json,
+                        {
+                            "prompt_tokens": 10,
+                            "completion_tokens": 5,
+                            "total_tokens": 15,
+                            "estimated": False,
+                        },
+                    ),
+                ) as complete_mock,
+            ):
+                plan = service.draft_execution_plan(
+                    AgentPlanRequest(
+                        workspace=str(workspace),
+                        task="Add validation to app.py",
+                        provider="ollama",
+                        model="qwen2.5:1.5b",
+                    )
+                )
+
+        self.assertEqual(plan["model"], "deepseek-chat")
+        self.assertEqual(plan["context_files"], ["src/app.py"])
+        self.assertTrue(plan["needs_context"])
+        self.assertEqual(plan["tasks"][0]["step"], "Read app.py")
+        self.assertEqual(plan["tasks"][1]["files"], ["src/app.py"])
+        prompt = complete_mock.call_args.args[2]
+        self.assertIn("src/app.py", prompt)
+        self.assertNotIn("x = 1", prompt)  # planning never sends file contents
+
+    def test_optimize_prompt_uses_online_model(self) -> None:
+        with TemporaryDirectory() as directory:
+            service = AgentWebService(chat_db_path=Path(directory) / "history.sqlite3")
+            with (
+                patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-key"}),
+                patch(
+                    "agent_lib.web_server.complete_with_usage",
+                    return_value=(
+                        "更清晰的输入",
+                        {
+                            "prompt_tokens": 20,
+                            "completion_tokens": 10,
+                            "total_tokens": 30,
+                            "estimated": False,
+                        },
+                    ),
+                ) as complete_mock,
+            ):
+                result = service.optimize_prompt("draft input", "task")
+
+        self.assertEqual(result["text"], "更清晰的输入")
+        self.assertEqual(result["model"], "deepseek-chat")
+        self.assertEqual(complete_mock.call_args.kwargs["provider"], "deepseek")
+        self.assertIn("code-change task", complete_mock.call_args.args[1])
+
+    def test_optimize_prompt_requires_key_and_text(self) -> None:
+        with TemporaryDirectory() as directory:
+            service = AgentWebService(chat_db_path=Path(directory) / "history.sqlite3")
+            with patch.dict(
+                os.environ, {"DEEPSEEK_API_KEY": "", "DEEPSEEK_API_KEY_CP": ""}
+            ):
+                with self.assertRaisesRegex(ValueError, "DEEPSEEK_API_KEY"):
+                    service.optimize_prompt("draft")
+            with self.assertRaisesRegex(ValueError, "请先输入"):
+                service.optimize_prompt("   ")
 
     def test_session_rename_delete_and_llm_call_recording(self) -> None:
         with TemporaryDirectory() as directory:

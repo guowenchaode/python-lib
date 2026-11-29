@@ -43,8 +43,8 @@ Model availability depends on your Ollama installation; inspect `ollama list`.
 
 Both the planner (thinking) model and the coder (execution) model can run either on
 local Ollama or on the DeepSeek API; the web UI lists every model from both providers
-in the same dropdown. Configure `DEEPSEEK_API_KEY` (and optionally
-`DEEPSEEK_BASE_URL`) to enable the online models. The CLI accepts
+in the same dropdown. Configure `DEEPSEEK_API_KEY` (or `DEEPSEEK_API_KEY_CP`) and
+optionally `DEEPSEEK_BASE_URL` to enable the online models. The CLI accepts
 `--planner-provider` / `--coder-provider` with `ollama` or `deepseek`.
 
 ### Timeouts and retries
@@ -98,9 +98,23 @@ execution timeline share one scrolling area above the input box, and the compose
 holds the `Chat`/`Agent` mode switch plus `Skill`, thinking model, and execution model
 selectors. The gear button in the composer opens provider selection, a model connection
 test, and model-list refresh. Model and mode switching is disabled while a run is active.
+The **✨ 优化** button sends the current draft to the online DeepSeek model, which rewrites
+it into a clearer, self-contained prompt and replaces the input (Agent mode asks for a
+precise code-change task). It uses `AGENT_OPTIMIZER_MODEL` (default `deepseek-chat`) and
+requires the DeepSeek key.
 Chat sessions live in a collapsible right-hand rail with eight sessions per page and
 previous/next page buttons; the toggle in the chat header hides or restores the rail and
-the choice is remembered.
+the choice is remembered. The header also has a **⛶ maximize** button that expands the
+chat pane over the editor (press it again to restore). The active session title is shown
+next to **COPILOT CHAT** in the pane header (`新会话` before the first message).
+
+The composer places `Skill`, thinking model, and execution model on the row after the
+`Chat`/`Agent` switch, and each model selector has a **测试** button that reports the
+round-trip latency (e.g. `✓ 850 ms`) or a failure tooltip. The **◇ Plan** button asks the
+online DeepSeek model for an execution plan without sending any context file; the plan is
+rendered as its own card listing the steps and the files it recommends for context (with
+one-click **+ file** / **全部添加**). The latest plan is sent together with the prompt on
+the next chat or Agent request.
 
 While a task runs, the execution header and the composer expose a **stop** button. Each
 model step records the exact request (system prompt, user prompt or chat transcript)
@@ -108,6 +122,13 @@ and response; “查看模型请求 / 返回” opens that record in an in-page 
 “全部请求” lists every call for the run. Steps also show operation chips (file, symbol,
 method, attempt, changed files) plus the concrete error inline when a step fails.
 Chat sessions can be renamed or closed from the rail (hover a row).
+
+Sending shows your message in the transcript immediately and clears the composer. While
+a reply is still running, further sends are queued above the composer (edit ✎ or remove
+×) and dispatched automatically in order when the reply finishes. ↑/↓ in the composer
+recall previous inputs, whose history survives reloads (last 50 entries). Each message
+body is capped at 180 px with its own scrollbar; every message has copy and ⤢ buttons,
+the latter opening a popup with the full content.
 
 Retries are automatic: the HTTP client retries transient model failures
 (`MODEL_MAX_RETRIES`, default 1), an invalid planner plan is repaired with one follow-up
@@ -126,9 +147,13 @@ estimate is used and marked as estimated.
 
 Each run shows a live timer in the execution header; every step shows its own elapsed
 time, and retried model calls keep their per-attempt durations. If a task fails or is
-stopped, the execution panel asks whether to **retry** (a new job with the same
-workspace, task, and models) or **finish** the execution. The page restores the last
-workspace and chat session on load unless a deep link provides them.
+stopped, the execution panel asks whether to **retry** or **finish** the execution.
+Clicking **✎ 修改任务/模型** opens an inline editor where the task prompt, thinking model,
+and execution model can be changed before retrying; the new job keeps the same workspace
+but uses the edited prompt and models. The last workspace and chat
+session are stored by the backend (`agent_ui_state`) and mirrored into the URL
+(`?workspace=…&session=…`), so a plain refresh or a different browser port still
+restores them; a deep link takes precedence.
 
 Planner output is validated leniently where the intent is unambiguous: missing
 `instruction` fields on JavaDoc tasks are derived, and class-level
@@ -148,14 +173,28 @@ the minimap, and the line-number gutter stays visible.
 
 `Ctrl+P` (or the **搜索** button in the tab bar) opens a VS Code-style file search over
 the whole workspace: type to filter, use the arrow keys to select, Enter to open, Esc to
-close. In the Explorer, hovering a file or folder reveals a `+` button that adds that
-path to the Chat context as an attachment (folders are expanded by the backend within
-the attachment limits).
+close. The index only includes text/source extensions and skips build outputs
+(`build/`, `bin/`, `out/`, `target/`, `dist/`, `intermediates/`, …), so compiled
+`.class`/`.dex` artifacts never mask the real sources. In the Explorer, hovering a file
+or folder reveals a `+` button that adds that path to the Chat context as an attachment
+(folders are expanded by the backend within the attachment limits).
 The execution timeline auto-refreshes while the run is active and records
 observable Action Steps for repository indexing, Planner planning, code
 slicing, each Coder call, syntax checks, and file writes. Chat sessions also
 show their latest model/execution steps. These records are operational progress,
-not private model chain-of-thought. Run progress is persisted with local Agent
+not private model chain-of-thought. The expanded timeline starts with a **LangGraph flow
+chart** (初始化 → 索引 → Planner → 切片 → Coder → 校验 → 写入 → 完成) whose nodes light up
+live: a pulsing blue dot marks the running node, green/red/amber dots mark success,
+failure, and cancellation, and each step row repeats its own status light. **Clicking a
+node** opens its key information — every step for that node with status, duration, model,
+and action text. Steps carry a node-prefixed id (`plan_changes-…`) so the chart stays in
+sync with the backend graph.
+Each message module has its own background (user = blue-tinted, assistant = neutral,
+execution steps = dark slate with a status-colored left border), and the model-call
+dialog always shows the request that was sent even when the model has not returned yet. Once a run finishes, its timeline collapses into a
+single summary line (✓/✕/■ + step count, duration, tokens) so earlier messages stay
+visible; **查看详情** reopens the steps and **收起详情** hides them again. The retry
+prompt remains visible for failed or stopped runs. Run progress is persisted with local Agent
 history; detailed JSONL events are stored inside the target workspace under
 `<workspace>/.al_ai/agent.jsonl`. Chat-only skills without a workspace fall back to
 `<project>/cache/agent_logs/agent-chat.jsonl` (override with `AGENT_CACHE_DIR`). The
@@ -163,8 +202,13 @@ Ollama page reports
 the `ollama.exe` process and API status, supports multi-turn chat with installed
 models, and saves session history in a local SQLite database. Set
 `OLLAMA_CHAT_DB` to choose a different history database path.
-The open file contributes a compact module overview by default rather than a
-full-file dump. Python files are split into functions, classes, and class
+The open file contributes a compact module overview for code-maintenance runs. For
+chat answers, the open file's full text (up to 60,000 characters, then truncated) is
+also sent to the model, so it never asks you to paste the file; when code slices are
+selected, those slices are sent instead of the whole file. Closing the editor tab keeps
+that overview (and its code slices) in the chat context, so the next message still
+includes the file; the context chip above the composer reopens it in the editor, while
+opening a different file replaces the context. Python files are split into functions, classes, and class
 methods; Java files into top-level types; other text files can be added as a
 whole-file slice. Add or remove slices from the Chat pane; selected slice paths
 and symbols are persisted per session and restored when reopened.
@@ -180,7 +224,8 @@ The root `ops.bat` menu includes **Compile React UI**. The build action runs
 `npm run build` in the React project. For the first setup, install its packages
 once with `npm --prefix agent_lib\frontend install`.
 Planner and coder models can each use local Ollama or the DeepSeek API. Configure
-`DEEPSEEK_API_KEY` in the process environment to use the API, with optional
+`DEEPSEEK_API_KEY` (the legacy `DEEPSEEK_API_KEY_CP` is also accepted) in the process
+environment to use the API, with optional
 `DEEPSEEK_BASE_URL` (defaults to `https://api.deepseek.com`).
 
 The Agent page offers the `本地文件问答` read-only skill and the existing
